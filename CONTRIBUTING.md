@@ -43,7 +43,9 @@ Untested generated code and long generated descriptions are hard to review and w
 
 ## Building
 
-`build/arm64/rebuild_all.sh` builds everything; `build/arm64/package.sh` assembles the installer package in
+For the CrossOver x64 D3D12 stack, follow the [clean source build and hardware checks](docs/CROSSOVER-D3D12.md).
+For the native driver, `build/arm64/rebuild_all.sh` is a local incremental RM/kext workflow.
+`build/arm64/package.sh` assembles previously built native components and separately supplied firmware in
 `out/package-arm64`. `docs/ARM64-PORT-NOTES.md` has the details and `docs/HOW-IT-WORKS.md` the layout of the source.
 
 Problems that also happen on Intel Macs or OpenCore PCs belong to the original driver:

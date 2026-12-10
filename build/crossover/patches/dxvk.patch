@@ -1,0 +1,29 @@
+diff --git a/src/dxgi/dxgi_adapter.cpp b/src/dxgi/dxgi_adapter.cpp
+index c9160dc..e0baa42 100644
+--- a/src/dxgi/dxgi_adapter.cpp
++++ b/src/dxgi/dxgi_adapter.cpp
+@@ -507,8 +507,23 @@ namespace dxvk {
+ 
+     if (deviceProp.vk11.deviceLUIDValid)
+       std::memcpy(&desc.AdapterLuid, deviceProp.vk11.deviceLUID, VK_LUID_SIZE);
+-    else
++    else {
+       desc.AdapterLuid = GetAdapterLUID(m_index);
++#ifdef _WIN32
++      // The Steam bottle has one NVK adapter driving one Wine display.
++      // Its active display path has the same LUID in every process.
++      if (deviceProp.vk12.driverID == VK_DRIVER_ID_MESA_NVK
++       && env::getEnvVar("NVK_CROSSOVER_SPLIT_MEMORY") == "1"
++       && m_index == 0 && !m_factory->GetDXVKInstance()->enumAdapters(1)) {
++        DISPLAYCONFIG_PATH_INFO path = {};
++        DISPLAYCONFIG_MODE_INFO modes[4] = {};
++        UINT32 pathCount = 1, modeCount = 4;
++        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, &path, &modeCount, modes, nullptr) == ERROR_SUCCESS
++         && pathCount == 1)
++          desc.AdapterLuid = path.sourceInfo.adapterId;
++      }
++#endif
++    }
+ 
+     return desc;
+   }

@@ -71,7 +71,8 @@ Apple Silicon 游戏默认 CPU 和 GPU 共用同一块内存，可隔着线缆�
 | 测试环境 | MacBook Pro M1 Pro、macOS 27.0.1、雷电 3 显卡盒（Intel JHL7540 控制器）、GeForce RTX 3070（GA104） |
 | 应该能用 | Ampere（RTX 30 系列）显卡；其他 Turing 及更新的显卡在 Apple Silicon 上未测试 |
 | 支持的游戏 | 使用系统默认 GPU、且没有启用强化运行时（hardened runtime）签名的原生 Apple Silicon Metal 游戏 |
-| 暂不支持 | Rosetta（Intel 版）游戏和 CrossOver 预计可以运行，但未测试；启用强化运行时的应用无法切换到这块显卡 |
+| CrossOver | Steam bottle 的 64 位 D3D12 已在 RTX 3070 上跑通 Steel Nomad，见[构建与实测](docs/CROSSOVER-D3D12.md) |
+| 暂不支持 | 启用强化运行时且限制加载插件的应用无法切换到这块显卡 |
 
 ## 开始之前
 
@@ -214,7 +215,7 @@ NVMTL_SHMIRROR=0 launch/usenv.sh "/Applications/Some Game.app"
 - **拔插显卡盒**：桌面由内置 GPU 绘制，所以拔掉显卡盒不会让桌面崩溃（正在显卡上运行的游戏会失去显卡），但显卡通常
   要重启后才能重新使用。每次开机只插一次。
 - **游戏让 GPU 出错**（少见）：这个游戏会失去显卡，其他应用不受影响。重新启动游戏即可；如果显卡一直不可用，重启 Mac。
-- **Rosetta 和 CrossOver** 游戏未经测试，默认不开启共享内存加速。
+- **Rosetta 和 CrossOver** 默认关闭 shmirror。x86_64 Metal 探针验证了可选的共享内存镜像；CrossOver 的 D3D12 实测采用独显内存分配。
 - **启用强化运行时的应用**（很多 Mac App Store 游戏）无法通过 `usenv` 切换到这块显卡。
 - 性能受限于显卡盒经由雷电提供的 PCIe 3.0 x4 链路：每次访问系统内存都要花上几微秒，这也是共享内存加速如此重要的原因。
 

@@ -26,17 +26,23 @@ KC="$HOME/nvdev/sign/nvdev.keychain-db"; SIGN=(-s -)
 # the keychain locks at every reboot; its password lives next to it (setup-signing.sh), so no dialog ever appears
 # (item 28: the identity did NOT make kernelmanagerd skip the approval - it is per binary for non-Apple signatures -
 # so it is used only when the keychain opens without a dialog; otherwise ad-hoc, which never prompts)
-if [ -f "$KC" ] && [ -f "$HOME/nvdev/sign/pw" ] && security unlock-keychain -p "$(cat "$HOME/nvdev/sign/pw")" "$KC" 2>/dev/null \
+if [ "${NVMTL_ADHOC_ONLY:-0}" != 1 ] && [ -f "$KC" ] && [ -f "$HOME/nvdev/sign/pw" ] && security unlock-keychain -p "$(cat "$HOME/nvdev/sign/pw")" "$KC" 2>/dev/null \
    && security find-identity -v -p codesigning "$KC" 2>/dev/null | grep -q "NullMoth Dev Signing"; then
   SIGN=(-s "NullMoth Dev Signing" --keychain "$KC"); fi
 for k in NVRM NVAccelArm; do ditto "$OUT/$k.kext" "$PKG/Library/Extensions/$k.kext" || exit 1; codesign -f "${SIGN[@]}" "$PKG/Library/Extensions/$k.kext" 2>/dev/null || codesign -f -s - "$PKG/Library/Extensions/$k.kext" 2>/dev/null; done
 echo "kexts signed: $(codesign -dvv "$PKG/Library/Extensions/NVRM.kext" 2>&1 | grep -E '^(TeamIdentifier|Signature)=' | tr '\n' ' ')"
+# Build the native decoder from the same RM and Mesa headers as the user driver.
+bash "$REPO/build/arm64/build_nvdec.sh" || exit 1
 # the Metal plugin bundle: universal executable, universal translator beside it (the plugin looks there first)
 B="$PKG/Library/GPUBundles/NVMTLDriver.bundle/Contents"; mkdir -p "$B/MacOS"
 lipo -create "$REPO/out/plugin/NVMTLDriver-arm64" "$REPO/out/plugin/NVMTLDriver-x86_64" -output "$B/MacOS/NVMTLDriver" || exit 1
 lipo -create "$REPO/out/translator/release/libnvmtl_translate.dylib" "$REPO/out/translator/x86_64-apple-darwin/release/libnvmtl_translate.dylib" \
      -output "$B/MacOS/libnvmtl_translate.dylib" || exit 1
 install_name_tool -id @rpath/libnvmtl_translate.dylib "$B/MacOS/libnvmtl_translate.dylib"   # cargo leaves the build path as the install name
+cp "$REPO/out/plugin/libnvdec_ga104.dylib" "$B/MacOS/" || exit 1
+mkdir -p "$B/Resources/licenses"
+cp "$REPO/plugin/video/nvdec/LICENSE" "$B/Resources/licenses/nvdec-MIT.txt" || exit 1
+cp "$REPO/plugin/video/nvdec/webkit/VTVideoDecoderSPI.h" "$B/Resources/licenses/nvdec-WebKit.txt" || exit 1
 cp "$REPO/build/arm64/NVMTLDriver-Info.plist" "$B/Info.plist"
 # nested code first, then the bundle: codesign refuses a bundle whose dylib is unsigned
 codesign -f -s - "$B/MacOS/libnvmtl_translate.dylib" || exit 1
@@ -69,6 +75,7 @@ chmod +x "$PKG/nullmoth-runtime-check.sh"
 # the user-facing README and the per-game launcher (usenv: the NVIDIA card as one app's default Metal device)
 # (the repository's README.md + README.zh-CN.md, the same files)
 cp "$REPO/README.md" "$PKG/README.md" && cp "$REPO/README.zh-CN.md" "$PKG/README.zh-CN.md" || exit 1
+mkdir -p "$PKG/docs" && cp "$REPO/docs/CROSSOVER-D3D12.md" "$REPO/docs/ARM64-PORT-NOTES.md" "$PKG/docs/" || exit 1
 mkdir -p "$PKG/launch" && cp "$REPO/tools/arm64-probes/usenv.sh" "$REPO/out/usenv/libusenv.dylib" "$REPO/out/usenv/defaultdev" "$PKG/launch/" || exit 1
 chmod +x "$PKG/launch/usenv.sh" "$PKG/launch/defaultdev"
 # the installer checks every file against SHA256SUMS before it copies anything (paths relative to the package root)

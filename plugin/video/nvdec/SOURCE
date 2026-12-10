@@ -1,0 +1,13 @@
+The native RM, channel, AV1, H.264 and surface-layout sources in core/ are
+from mickys/nvenc 0.9.5 (MIT), as maintained in
+https://github.com/nullmoth/nvidia-macos-driver/tree/f9e3dd03c05ad4c8d42bf33bed1134653d3529b2/vendor/nvenc
+Original revision: 1e91845d6f37d8bce671d62c14f4390324da3659.
+See LICENSE. The AV1 CDF tables come from the AV1 specification. The source
+uses the public NVIDIA class definitions and the Mesa NVK NVDEC layout.
+Local changes use portable untile copies and propagate hardware, allocation
+and channel errors on the arm64 GA104 path. decoder.m implements a synchronous
+VideoToolbox decoder with per-session reference surfaces and actual GPU selection.
+
+The BSD-licensed SPI declarations in webkit/ come from WebKit revision
+3bfbc200370710495ffa440abdd31b943c83ad7a, Source/ThirdParty/libwebrtc/Source/webrtc/webkit_sdk/WebKit/.
+The copyright notices are included in the headers.

@@ -17,6 +17,9 @@
 #include <math.h>
 #define VK_NO_PROTOTYPES 1
 #include <vulkan/vulkan.h>
+#ifdef NVMTL_USE_SPIRV_TOOLS
+#include <spirv-tools/libspirv.h>
+#endif
 #include "nvmtl_vk.h"
 #include "nvmtl_tex_upload.h"
 #include "nvmtl_cmd_refusal.h"
@@ -228,7 +231,7 @@ void nvmtl_vk_counts(uint64_t *bm, uint64_t *bg, uint64_t *im, uint64_t *ig, siz
 #define INSTANCE_FNS(X) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceFeatures) \
     X(vkEnumerateDeviceExtensionProperties) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceMemoryProperties2) X(vkGetPhysicalDeviceProperties2) X(vkCreateDevice) X(vkGetDeviceProcAddr)
 #define DEVICE_FNS(X) X(vkGetDeviceQueue) X(vkCreateBuffer) X(vkGetBufferMemoryRequirements) X(vkAllocateMemory) \
-    X(vkBindBufferMemory) X(vkMapMemory) X(vkUnmapMemory) X(vkCreateImage) X(vkGetImageMemoryRequirements) X(vkBindImageMemory) \
+    X(vkBindBufferMemory) X(vkMapMemory) X(vkUnmapMemory) X(vkCreateImage) X(vkGetImageMemoryRequirements) X(vkGetImageMemoryRequirements2) X(vkBindImageMemory) \
     X(vkCreateImageView) X(vkCreateRenderPass) X(vkCreateFramebuffer) X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) \
     X(vkDestroyPipeline) X(vkDestroyRenderPass) X(vkCreateGraphicsPipelines) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdPushConstants) X(vkCreateCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) \
     X(vkCmdBeginRenderPass) X(vkCmdBindPipeline) X(vkCmdDraw) X(vkCmdEndRenderPass) X(vkEndCommandBuffer) \
@@ -479,6 +482,12 @@ static VkResult nvmtl_opaque_CreateComputePipelines(VkDevice dev, VkPipelineCach
 {
     if (count != 1) return VK_ERROR_INITIALIZATION_FAILED;
     VkPipeline handle = VK_NULL_HANDLE;
+    VkComputePipelineCreateInfo pinfo;
+    if (g_pstat) {
+        pinfo = *info;
+        pinfo.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
+        info = &pinfo;
+    }
     VkResult result = pvkCreateComputePipelines(dev, cache, count, info, allocator, &handle);
     if (result == VK_SUCCESS) *out = handle;
     else if (handle) pvkDestroyPipeline(dev, handle, allocator);
@@ -2016,12 +2025,12 @@ static void nvmtl_vk_image_census(void)
               (unsigned long long)(nvmtl_vk_vram_bytes() >> 20), (unsigned long long)(bud >> 20), (unsigned long long)(used >> 20), m ? "measured" : "estimated",
               nvmtl_tex_objs_live(), nvmtl_tex_objs_released()); }
 }
-static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, VkDeviceMemory *mem, uint32_t *sysmem, const char *what)
+static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, const VkMemoryDedicatedAllocateInfo *dedicated, VkDeviceMemory *mem, uint32_t *sysmem, const char *what)
 {
     *sysmem = 0;
     int mt = memtype(mr->memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (mt < 0) { nvlog("vk: no device-local memory type for the %s image", what); return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
-    VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr->size, (uint32_t)mt };
+    VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, dedicated, mr->size, (uint32_t)mt };
     uint64_t bud = 0, used = 0, freev = 0; int measured = 0;
     int gate = nvmtl_vk_vram_wall(mr->size, &freev, &bud, &used, &measured);
     VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -2062,13 +2071,23 @@ static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, VkDevic
     }
     return r;
 }
-static VkResult nvmtl_alloc_opaque_image_mem(const VkMemoryRequirements *mr, void **out, uint32_t *sysmem, const char *what)
+// Standalone optimal images have one allocation each. Naming the image lets
+// the ICD use lossless color or depth compression when its format supports it.
+static VkResult nvmtl_alloc_opaque_image_mem(nvk_image *image, const char *what)
 {
+    VkImageMemoryRequirementsInfo2 info = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, NULL, image->img };
+    VkMemoryDedicatedRequirements pref = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
+    VkMemoryRequirements2 req = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &pref };
+    pvkGetImageMemoryRequirements2(g_dev, &info, &req);
+    VkMemoryDedicatedAllocateInfo dedicated = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, NULL, image->img, VK_NULL_HANDLE };
     VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkResult result = nvmtl_vk_alloc_image_mem(mr, &memory, sysmem, what);
+    VkResult result = nvmtl_vk_alloc_image_mem(&req.memoryRequirements,
+        pref.prefersDedicatedAllocation || pref.requiresDedicatedAllocation ? &dedicated : NULL,
+        &memory, &image->sysmem, what);
     if (result == VK_SUCCESS) {
-        *out = memory;
-        if (!*sysmem) nvmtl_vk_budget_charge(mr->size);
+        image->mem = memory;
+        image->alloc = req.memoryRequirements.size;
+        if (!image->sysmem) nvmtl_vk_budget_charge(image->alloc);
     }
     return result;
 }
@@ -2119,9 +2138,7 @@ static int nvmtl_vk_image_create_ms_lifetime_body(uint32_t w, uint32_t h, uint32
         VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
     nvmtl_vk_image_mutable(&ici, out);
     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(ms)");
-    VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
-    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "multisample"), "vkAllocateMemory(ms)");
-    out->alloc = mr.size;
+    VKCK(nvmtl_alloc_opaque_image_mem(out, "multisample"), "vkAllocateMemory(ms)");
     VKCK(pvkBindImageMemory(g_dev, out->img, out->mem, 0), "vkBindImageMemory(ms)");
     VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, out->img, mtl_type == 8 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, (VkFormat)vkfmt,
         { 0, 0, 0, 0 }, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers } };
@@ -2168,9 +2185,7 @@ static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uin
     if (ext) ici.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
     nvmtl_vk_image_mutable(&ici, out);
     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage");
-    VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
-    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "colour"), "vkAllocateMemory(image)");
-    out->alloc = mr.size;
+    VKCK(nvmtl_alloc_opaque_image_mem(out, "colour"), "vkAllocateMemory(image)");
     VKCK(pvkBindImageMemory(g_dev, out->img, out->mem, 0), "vkBindImageMemory");
     VkComponentMapping swz = nvmtl_a8_mapping(a8);
     VkImageViewType viewType = mtl_type == 0 ? VK_IMAGE_VIEW_TYPE_1D : mtl_type == 1 ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : mtl_type == 3 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
@@ -3133,7 +3148,15 @@ int nvmtl_vk_bind_buffer_offset(nvk_cmdbuf *c, uint32_t set, uint32_t index, siz
 
 #define NVMTL_TABLES_PER_PAGE 256
 #define NVMTL_TABLE_BYTES ((2 * NVMTL_NBUF + NVMTL_NTEX) * sizeof(uint64_t))
-typedef struct nvmtl_address_page { nvk_buffer buffer; struct nvmtl_address_page *next; nvk_buffer vram; uint64_t *shadow; } nvmtl_address_page;
+typedef struct nvmtl_address_page {
+    nvk_buffer buffer;
+    struct nvmtl_address_page *next;
+    nvk_buffer vram;
+    uint64_t *shadow;
+    // Zero marks a slot that has never been written. Otherwise this is one plus
+    // the number of texture words through the last nonzero entry.
+    uint16_t written_tex[NVMTL_TABLES_PER_PAGE];
+} nvmtl_address_page;
 // A page in VRAM through BAR1 (NVMTL_TABLES_BAR=1/2) is written with uncached stores, one PCIe write each: 192 a table
 // made the CPU the bottleneck (runs 266-268, 451). With NVMTL_TABLES_DIFF=1 (experiment, OFF) the page keeps a cached copy
 // of what it holds and a table stores only the words that differ (19 of 192 in Cyberpunk) - yet SLOWER than whole tables
@@ -3360,9 +3383,11 @@ static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBuf
     if (!self) nvlog("address table: page has no device address - array_ref<void> arguments will read 0");
     else self += slot * NVMTL_TABLE_BYTES;
     for (unsigned i = 0; i < NVMTL_NBUF; ++i) addresses[NVMTL_NBUF + i] = self ? self + i * sizeof(uint64_t) : 0;
+    unsigned tex_words = 0;
     for (unsigned i = 0; i < NVMTL_NTEX; ++i) {
         const nvmtl_slot *s = t ? &t->s[which][NVMTL_NBUF + i] : NULL;
         addresses[2 * NVMTL_NBUF + i] = (s && s->kind == NVMTL_SLOT_TEX && s->h) ? (uint64_t)s->size : 0;
+        if (addresses[2 * NVMTL_NBUF + i]) tex_words = i + 1;
     }
     if (page->shadow) {
         uint64_t *sh = page->shadow + (size_t)slot * (NVMTL_TABLE_BYTES / sizeof(uint64_t));
@@ -3372,7 +3397,20 @@ static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBuf
         const unsigned long long nt = atomic_fetch_add(&g_td_tables, 1) + 1, nw = atomic_fetch_add(&g_td_words, stored) + stored;
         if (!(nt & (nt - 1)) && nt >= 1024) nvlog("address tables: %llu written into VRAM pages with %llu words stored (%.1f of %u a table)",
                                                   nt, nw, (double)nw / nt, (unsigned)(NVMTL_TABLE_BYTES / sizeof(uint64_t)));
-    } else nvmtl_devcpy((uint8_t *)page->buffer.map + slot * NVMTL_TABLE_BYTES, addresses, NVMTL_TABLE_BYTES);
+    } else {
+        uint64_t *dst = (uint64_t *)((uint8_t *)page->buffer.map + slot * NVMTL_TABLE_BYTES);
+        const unsigned previous = page->written_tex[slot];
+        if (!previous || !self) {
+            nvmtl_devcpy(dst, addresses, NVMTL_TABLE_BYTES);
+        } else {
+            // These self pointers are permanent for this slot. Clear any old
+            // texture suffix when the next snapshot uses fewer bindings.
+            nvmtl_devcpy(dst, addresses, NVMTL_NBUF * sizeof(*dst));
+            const unsigned count = tex_words > previous - 1 ? tex_words : previous - 1;
+            nvmtl_devcpy(dst + 2 * NVMTL_NBUF, addresses + 2 * NVMTL_NBUF, count * sizeof(*dst));
+        }
+        page->written_tex[slot] = self ? tex_words + 1 : 0;
+    }
     *out = (VkDescriptorBufferInfo){ (VkBuffer)nvmtl_page_gpu_buf(page), slot * NVMTL_TABLE_BYTES, NVMTL_TABLE_BYTES };
     c->address_count++;
     return 0;
@@ -4050,9 +4088,7 @@ static int nvmtl_vk_depth_create_full_lifetime_body(uint32_t w, uint32_t h, uint
         NVMTL_DEPTH_USAGE, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(depth)");
     out->usage = (uint32_t)ici.usage;
-    VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
-    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "depth"), "vkAllocateMemory(depth)");
-    out->alloc = mr.size;
+    VKCK(nvmtl_alloc_opaque_image_mem(out, "depth"), "vkAllocateMemory(depth)");
     VKCK(pvkBindImageMemory(g_dev, out->img, out->mem, 0), "vkBindImageMemory(depth)");
     VkImageViewType vt = out->mtl_type == 3 || out->mtl_type == 8 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : out->mtl_type == 5 ? VK_IMAGE_VIEW_TYPE_CUBE
                        : out->mtl_type == 6 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
@@ -5051,6 +5087,36 @@ void nvmtl_vk_sampler_destroy(nvk_sampler *s)
     nvmtl_sampler_release(handle);
 }
 
+#ifdef NVMTL_USE_SPIRV_TOOLS
+static spv_binary nvmtl_optimize_compute(const uint32_t *words, size_t word_count)
+{
+    const char *enabled = getenv("NVMTL_SPIRV_OPT");
+    if (!enabled || strcmp(enabled, "1") != 0) return NULL;
+    spv_optimizer_t *optimizer = spvOptimizerCreate(SPV_ENV_VULKAN_1_3);
+    spv_optimizer_options options = spvOptimizerOptionsCreate();
+    spv_validator_options validator = spvValidatorOptionsCreate();
+    spv_binary binary = NULL;
+    const char *passes[] = { "-O" };
+    if (optimizer && options && validator &&
+        spvOptimizerRegisterPassesFromFlagsWhilePreservingTheInterface(optimizer, passes, 1)) {
+        // Reflection uses the input module. Preserve its descriptor and specialization interfaces.
+        spvValidatorOptionsSetScalarBlockLayout(validator, true);
+        spvOptimizerOptionsSetRunValidator(options, true);
+        spvOptimizerOptionsSetValidatorOptions(options, validator);
+        spvOptimizerOptionsSetPreserveBindings(options, true);
+        spvOptimizerOptionsSetPreserveSpecConstants(options, true);
+        if (spvOptimizerRun(optimizer, words, word_count, &binary, options) != SPV_SUCCESS) {
+            spvBinaryDestroy(binary);
+            binary = NULL;
+        }
+    }
+    if (optimizer) spvOptimizerDestroy(optimizer);
+    if (options) spvOptimizerOptionsDestroy(options);
+    if (validator) spvValidatorOptionsDestroy(validator);
+    return binary;
+}
+#endif
+
 static int nvmtl_vk_compute_pipeline_create_g(const void *cs, size_t n, uint32_t flags, nvk_pipeline *out);
 int nvmtl_vk_compute_pipeline_create(const void *cs, size_t n, nvk_pipeline *out) { return nvmtl_vk_compute_pipeline_create_g(cs, n, 0, out); }
 static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size_t n, uint32_t flags, nvk_pipeline *out);
@@ -5092,7 +5158,19 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
     out->bmask2_ok = (uint32_t)nvmtl_spirv_bmask_x(cs, n, out->bmask2, 1);
     VkShaderModuleCreateInfo smi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, n, (const uint32_t *)cs };
     VkShaderModule mod = VK_NULL_HANDLE;
-    VKCK(pvkCreateShaderModule(g_dev, &smi, NULL, &mod), "vkCreateShaderModule(compute)");
+#ifdef NVMTL_USE_SPIRV_TOOLS
+    spv_binary optimized = nvmtl_optimize_compute(smi.pCode, n / sizeof(uint32_t));
+    if (optimized) {
+        smi.pCode = optimized->code;
+        smi.codeSize = optimized->wordCount * sizeof(uint32_t);
+        nvlog("SPIRV-Tools: compute module %zu -> %zu bytes", n, smi.codeSize);
+    }
+#endif
+    VkResult module_rc = pvkCreateShaderModule(g_dev, &smi, NULL, &mod);
+#ifdef NVMTL_USE_SPIRV_TOOLS
+    spvBinaryDestroy(optimized);
+#endif
+    VKCK(module_rc, "vkCreateShaderModule(compute)");
     out->mod = mod;
     VkDescriptorSetLayout sl2c[3] = { g_setLayout, g_setLayout, g_heapLayout };
     VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, NVMTL_DISPATCH_PC_BYTES };

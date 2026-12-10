@@ -9593,12 +9593,13 @@ diff -ruN --exclude=subprojects --exclude=ci --exclude=build* --exclude=*.pyc --
 diff -ruN --exclude=subprojects --exclude=ci --exclude=build* --exclude=*.pyc --exclude=__pycache__ --exclude=*.bak* --exclude=*.orig --exclude=.git --exclude=open-gpu-kernel-modules --strip-trailing-cr upmesa/mesa-17ca6174/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c rebase263/mesa/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
 --- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c	1969-12-31 16:00:00
 +++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c	2026-10-05 13:15:54
-@@ -0,0 +1,498 @@
+@@ -0,0 +1,506 @@
 +
 +
 +
 +
 +#include "nvkmd_nvrm.h"
++#include "nouveau/headers/nvidia/hwref/turing/tu102/dev_mmu.h"
 +
 +#include "vk_log.h"
 +#include <stdlib.h>
@@ -9837,7 +9838,8 @@ diff -ruN --exclude=subprojects --exclude=ci --exclude=build* --exclude=*.pyc --
 +
 +
 +
-+	if (pte_kind == 0x8 ) {
++	if (pte_kind == NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE ||
++	    pte_kind == NV_MMU_PTE_KIND_Z16_COMPRESSIBLE_DISABLE_PLC) {
 +		if (isSystemMem)
 +			return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
 +			                 "nvk-compress: compressible kind %#x refused in system memory", pte_kind);
@@ -9849,6 +9851,12 @@ diff -ruN --exclude=subprojects --exclude=ci --exclude=build* --exclude=*.pyc --
 +		params.attr2 |= DRF_DEF(OS32, _ATTR2, _ZBC, _PREFER_ZBC);
 +		params.attr2 &= ~(0x3u << 2);
 +		params.attr2 |= DRF_DEF(OS32, _ATTR2, _GPU_CACHEABLE, _YES);
++		if (pte_kind == NV_MMU_PTE_KIND_Z16_COMPRESSIBLE_DISABLE_PLC) {
++			params.type = NVOS32_TYPE_DEPTH;
++			params.attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _16);
++			params.attr |= DRF_DEF(OS32, _ATTR, _Z_TYPE, _FIXED);
++			params.attr |= DRF_DEF(OS32, _ATTR, _ZS_PACKING, _Z16);
++		}
 +		params.format = pte_kind;
 +	}
 +
@@ -10662,7 +10670,7 @@ diff -ruN --exclude=subprojects --exclude=ci --exclude=build* --exclude=*.pyc --
 +   	.has_get_vram_used = true,
 +   	.has_alloc_tiled = true,
 +
-+   	.has_compression = true,
++      .has_compression = pdev->base.dev_info.cls_eng3d >= TURING_A,
 +   };
 +
 +   pdev->channelClass = nvkmd_nvrm_pdev_find_supported_class(pdev, ARRAY_SIZE(sChannelClasses), sChannelClasses);
@@ -11391,12 +11399,13 @@ diff -ruN --exclude=subprojects --exclude=ci --exclude=build* --exclude=*.pyc --
 diff -ruN --exclude=subprojects --exclude=ci --exclude=build* --exclude=*.pyc --exclude=__pycache__ --exclude=*.bak* --exclude=*.orig --exclude=.git --exclude=open-gpu-kernel-modules --strip-trailing-cr upmesa/mesa-17ca6174/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c rebase263/mesa/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
 --- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c	1969-12-31 16:00:00
 +++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c	2026-10-05 07:44:54
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,224 @@
 +
 +
 +
 +
 +#include "nvkmd_nvrm.h"
++#include "nouveau/headers/nvidia/hwref/turing/tu102/dev_mmu.h"
 +
 +#include "util/bitscan.h"
 +#include "util/u_memory.h"
@@ -11492,7 +11501,16 @@ diff -ruN --exclude=subprojects --exclude=ci --exclude=build* --exclude=*.pyc --
 +			params.attr |= DRF_DEF(OS32, _ATTR, _ZS_PACKING, _Z24S8);
 +			params.attr |= DRF_DEF(OS32, _ATTR, _COMPR, _NONE);
 +			break;
-+		case 0x8:
++		case NV_MMU_PTE_KIND_Z16_COMPRESSIBLE_DISABLE_PLC:
++			params.type = NVOS32_TYPE_DEPTH;
++			params.attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _16);
++			params.attr |= DRF_DEF(OS32, _ATTR, _Z_TYPE, _FIXED);
++			params.attr |= DRF_DEF(OS32, _ATTR, _ZS_PACKING, _Z16);
++			params.attr |= DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR);
++			params.attr |= DRF_DEF(OS32, _ATTR, _COMPR, _REQUIRED);
++			params.format = pte_kind;
++			break;
++		case NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE:
 +			params.type = NVOS32_TYPE_IMAGE;
 +			params.attr |= DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR);
 +			params.attr |= DRF_DEF(OS32, _ATTR, _COMPR, _REQUIRED);
@@ -11503,6 +11521,7 @@ diff -ruN --exclude=subprojects --exclude=ci --exclude=build* --exclude=*.pyc --
 +			break;
 +		default:
 +			fprintf(stderr, "[!] unsupported pte_kind(%#x)\n", pte_kind);
++			FREE(va);
 +			return vk_errorf(log_obj, VK_ERROR_UNKNOWN, "NV50_MEMORY_VIRTUAL: unsupported pte_kind %#x", pte_kind);
 +	}
 +
@@ -11514,7 +11533,8 @@ diff -ruN --exclude=subprojects --exclude=ci --exclude=build* --exclude=*.pyc --
 +   }
 +   if (pte_kind != 0 && params.format != pte_kind) {
 +      fprintf(stderr, "[!] params.format(%#x) != pte_kind(%#x)\n", params.format, pte_kind);
-+      nvkmd_va_free(&va->base);
++      nvRmApiFree(&rm, hMemoryVirt);
++      FREE(va);
 +      return vk_errorf(log_obj, VK_ERROR_UNKNOWN, "NV50_MEMORY_VIRTUAL: RM gave format %#x for pte_kind %#x", params.format, pte_kind);
 +   }
 +   va->hMemoryVirt = hMemoryVirt;

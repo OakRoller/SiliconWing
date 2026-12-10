@@ -1,0 +1,1526 @@
+--- a/src/nouveau/vulkan/meson.build
++++ b/src/nouveau/vulkan/meson.build
+@@ -300,7 +300,7 @@
+ nvk_flags = ['-DNVTYPES_USE_STDINT=1']
+ 
+ if host_machine.system() == 'darwin'
+-  nvk_deps += dependency('appleframeworks', modules : ['IOKit', 'CoreFoundation'])
++  nvk_deps += dependency('appleframeworks', modules : ['IOKit', 'CoreFoundation', 'Metal', 'QuartzCore', 'Foundation', 'CoreGraphics'])
+ endif
+ 
+ nvk_build_id = get_option('nvk-build-id')
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.c
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
+@@ -16,6 +16,7 @@
+ #include "nvk_rust.h"
+ #include "nvk_shader.h"
+ #include "nvkmd/nvkmd.h"
++#include "nvmtl_cfg.h"
+ 
+ #include "vk_pipeline_layout.h"
+ #include "vk_synchronization.h"
+@@ -63,6 +64,7 @@
+    nvk_cmd_pool_free_mem_list(pool, &cmd->owned_mem);
+    nvk_cmd_pool_free_gart_mem_list(pool, &cmd->owned_gart_mem);
+    nvk_cmd_pool_free_qmd_list(pool, &cmd->owned_qmd);
++   nvk_cmd_pool_free_vram_mem_list(pool, &cmd->owned_vram_mem);
+    util_dynarray_fini(&cmd->pushes);
+    util_dynarray_fini(&cmd->copy_memory_indirect_temps);
+    vk_command_buffer_finish(&cmd->vk);
+@@ -98,6 +100,7 @@
+    list_inithead(&cmd->owned_mem);
+    list_inithead(&cmd->owned_gart_mem);
+    list_inithead(&cmd->owned_qmd);
++   list_inithead(&cmd->owned_vram_mem);
+    cmd->pushes = UTIL_DYNARRAY_INIT;
+    cmd->copy_memory_indirect_temps = UTIL_DYNARRAY_INIT;
+ 
+@@ -124,7 +127,10 @@
+    nvk_cmd_pool_free_mem_list(pool, &cmd->owned_mem);
+    nvk_cmd_pool_free_gart_mem_list(pool, &cmd->owned_gart_mem);
+    nvk_cmd_pool_free_qmd_list(pool, &cmd->owned_qmd);
++   nvk_cmd_pool_free_vram_mem_list(pool, &cmd->owned_vram_mem);
+    cmd->upload_mem = NULL;
++   cmd->vram_mem = NULL;
++   cmd->vram_offset = 0;
+    cmd->push_mem = NULL;
+    cmd->push_mem_limit = NULL;
+    cmd->push = (struct nv_push) {0};
+@@ -288,6 +294,36 @@
+       cmd->upload_offset = size;
+    }
+ 
++   return VK_SUCCESS;
++}
++
++VkResult
++nvk_cmd_buffer_vram_alloc(struct nvk_cmd_buffer *cmd,
++                          uint32_t size, uint32_t alignment,
++                          uint64_t *addr)
++{
++   assert(size <= NVK_CMD_MEM_SIZE);
++
++   uint32_t offset = cmd->vram_offset;
++   if (alignment > 0)
++      offset = align(offset, alignment);
++
++   if (cmd->vram_mem != NULL && offset <= NVK_CMD_MEM_SIZE &&
++       size <= NVK_CMD_MEM_SIZE - offset) {
++      *addr = cmd->vram_mem->mem->va->addr + offset;
++      cmd->vram_offset = offset + size;
++      return VK_SUCCESS;
++   }
++
++   struct nvk_cmd_mem *mem;
++   VkResult result = nvk_cmd_pool_alloc_vram_mem(nvk_cmd_buffer_pool(cmd), &mem);
++   if (unlikely(result != VK_SUCCESS))
++      return result;
++   list_addtail(&mem->link, &cmd->owned_vram_mem);
++
++   *addr = mem->mem->va->addr;
++   cmd->vram_mem = mem;
++   cmd->vram_offset = size;
+    return VK_SUCCESS;
+ }
+ 
+@@ -362,6 +398,7 @@
+    VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
+ 
+    nvk_reset_cmd_buffer(&cmd->vk, 0);
++   cmd->crumb_n = 0;
+ 
+    if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)
+       cmd->state.inherited_pipeline_statistics =
+@@ -631,7 +668,25 @@
+    if (!barriers)
+       return;
+ 
+-   if (barriers & NVK_BARRIER_FLUSH_SHADER_DATA) {
++   static int bardbg = -1;
++   if (bardbg < 0) {
++      const char *e = nvmtl_cfg_getenv("NVK_BARDBG");
++      bardbg = e ? (int)strtol(e, NULL, 0) : 0;
++   }
++   if ((bardbg & 4) && nvk_cmd_buffer_last_subchannel(cmd) == SUBC_NV90C0)
++      return;
++   if ((bardbg & 1) && (barriers & NVK_BARRIER_FLUSH_SHADER_DATA) &&
++       nvk_cmd_buffer_last_subchannel(cmd) == SUBC_NV90C0) {
++      struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
++      P_IMMD(p, NVA0C0, WAIT_FOR_IDLE, 0);
++   } else if ((bardbg & 8) && (barriers & NVK_BARRIER_FLUSH_SHADER_DATA) &&
++       nvk_cmd_buffer_last_subchannel(cmd) == SUBC_NV90C0) {
++      struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
++      P_IMMD(p, NVA0C0, INVALIDATE_SHADER_CACHES, {
++         .data = DATA_TRUE,
++         .flush_data = FLUSH_DATA_FALSE,
++      });
++   } else if (barriers & NVK_BARRIER_FLUSH_SHADER_DATA) {
+       struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
+ 
+       /* This is also implicitly a WFI */
+@@ -781,6 +836,16 @@
+ 
+    if (!(engines & NVKMD_ENGINE_COMPUTE))
+       barriers &= ~NVK_BARRIER_INVALIDATE_QMD_DATA;
++
++   {
++      static int bardbg = -1;
++      if (bardbg < 0) {
++         const char *e = nvmtl_cfg_getenv("NVK_BARDBG");
++         bardbg = e ? (int)strtol(e, NULL, 0) : 0;
++      }
++      if ((bardbg & 6) && nvk_cmd_buffer_last_subchannel(cmd) == SUBC_NV90C0)
++         return;
++   }
+ 
+    if (!barriers)
+       return;
+@@ -973,10 +1038,29 @@
+                               (gdq_waits & ~cs->gdq_chain_fence) == 0;
+ 
+    cs->gdq_hold = gdq_chainable;
++   uint32_t *const hb_start = cmd->push.end;
++   uint32_t *const hb_push_start = cmd->push.start;
++   uint32_t *const hb_last_hdr = cmd->push.last_hdr;
++   const uint32_t hb_last_hdr_dw = cmd->push.last_hdr_dw;
++   const bool hb_cs_before = cmd->push_mem != NULL &&
++      nvk_cmd_buffer_last_subchannel(cmd) == SUBC_NV90C0;
+    nvk_cmd_flush_wait_dep(cmd, pDependencyInfo, true);
+    nvk_cmd_image_layout_transition(cmd, pDependencyInfo);
+    nvk_cmd_invalidate_deps(cmd, 1, pDependencyInfo);
+    cs->gdq_hold = false;
++   cs->hb_end = NULL;
++   if (hb_cs_before && cmd->push.start == hb_push_start &&
++       hb_start != NULL && cmd->push.end > hb_start &&
++       (uint32_t)(cmd->push.end - hb_start) <= ARRAY_SIZE(cs->hb_dw) &&
++       nvk_cmd_buffer_last_subchannel(cmd) == SUBC_NV90C0) {
++      cs->hb_n = (uint32_t)(cmd->push.end - hb_start);
++      memcpy(cs->hb_dw, hb_start, cs->hb_n * 4);
++      cs->hb_start = hb_start;
++      cs->hb_end = cmd->push.end;
++      cs->hb_push_start = hb_push_start;
++      cs->hb_last_hdr = hb_last_hdr;
++      cs->hb_last_hdr_dw = hb_last_hdr_dw;
++   }
+ 
+    cs->gdq_push_after_bar = NULL;
+    if (gdq_chainable && cmd->push.start == cs->gdq_push_start)
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.h
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.h
+@@ -224,6 +224,13 @@
+    bool active_compute_invocations_query;
+ 
+    uint32_t *gdq_qmd_map;
++   uint32_t *hb_start;
++   uint32_t *hb_end;
++   uint32_t *hb_push_start;
++   uint32_t *hb_last_hdr;
++   uint32_t hb_last_hdr_dw;
++   uint32_t hb_n;
++   uint32_t hb_dw[48];
+    uint32_t *gdq_prev_qmd;
+    uint32_t *gdq_push_start;
+    uint32_t *gdq_push_after_disp;
+@@ -304,8 +311,13 @@
+    struct list_head owned_mem;
+    struct list_head owned_gart_mem;
+    struct list_head owned_qmd;
++   struct list_head owned_vram_mem;
++
++   struct nvk_cmd_mem *vram_mem;
++   uint32_t vram_offset;
+ 
+    struct nvk_cmd_mem *upload_mem;
++   uint32_t crumb_n;
+    uint32_t upload_offset;
+ 
+    struct nvk_cmd_mem *cond_render_mem;
+@@ -455,6 +467,9 @@
+                                      uint32_t size, uint32_t alignment,
+                                      uint64_t *addr, void **ptr);
+ 
++VkResult nvk_cmd_buffer_vram_alloc(struct nvk_cmd_buffer *cmd,
++                                   uint32_t size, uint32_t alignment,
++                                   uint64_t *addr);
+ VkResult nvk_cmd_buffer_upload_data(struct nvk_cmd_buffer *cmd,
+                                     const void *data, uint32_t size,
+                                     uint32_t alignment, uint64_t *addr);
+--- a/src/nouveau/vulkan/nvk_cmd_dispatch.c
++++ b/src/nouveau/vulkan/nvk_cmd_dispatch.c
+@@ -180,6 +180,83 @@
+       nvk_cmd_buffer_flush_printf_buffer(cmd, desc);
+ }
+ 
++
++static uint32_t
++nvk_cs_vram_mode(void)
++{
++   static int v = -1;
++   if (v < 0) {
++      const char *e = nvmtl_cfg_getenv("NVK_CS_VRAM");
++      v = e ? atoi(e) : 3;
++      if (v < 0 || v > 3)
++         v = 0;
++   }
++   return (uint32_t)v;
++}
++
++static void
++nvk_cs_hoist_stat(bool hit)
++{
++   static uint64_t n[2];
++   n[hit]++;
++   const uint64_t t = n[0] + n[1];
++   if (!(t & (t - 1)) && t >= 256)
++      fprintf(stderr, "nvk: cs-vram hoist %llu of %llu dispatches (root and QMD in VRAM behind the barrier)\n",
++              (unsigned long long)n[1], (unsigned long long)t);
++}
++
++static bool
++nvk_cs_vram_flush(void)
++{
++   static int v = -1;
++   if (v < 0) {
++      const char *e = nvmtl_cfg_getenv("NVK_CS_VRAM_FLUSH");
++      v = e && e[0] == '1';
++   }
++   return v;
++}
++
++static bool
++nvk_cs_vram_sysmembar(void)
++{
++   static int v = -1;
++   if (v < 0) {
++      const char *e = nvmtl_cfg_getenv("NVK_CS_VRAM_SYSMEMBAR");
++      v = e && e[0] == '1';
++   }
++   return v;
++}
++
++static void
++nvk_cmd_i2m_compute(struct nvk_cmd_buffer *cmd, uint64_t dst_addr,
++                    const void *data, uint32_t size, bool flush)
++{
++   const uint32_t *dw = data;
++   uint32_t left = size / 4;
++   while (left > 0) {
++      const uint32_t n = MIN2(left, 480);
++      struct nv_push *p = nvk_cmd_buffer_push(cmd, n + 7);
++      P_MTHD(p, NVA0C0, LINE_LENGTH_IN);
++      P_NVA0C0_LINE_LENGTH_IN(p, n * 4);
++      P_NVA0C0_LINE_COUNT(p, 1);
++      P_NVA0C0_OFFSET_OUT_UPPER(p, dst_addr >> 32);
++      P_NVA0C0_OFFSET_OUT(p, dst_addr);
++      P_1INC(p, NVA0C0, LAUNCH_DMA);
++      P_NVA0C0_LAUNCH_DMA(p, {
++         .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
++         .completion_type = (nvk_cs_vram_flush() || (flush && left == n))
++                               ? COMPLETION_TYPE_FLUSH_ONLY
++                               : COMPLETION_TYPE_FLUSH_DISABLE,
++         .sysmembar_disable = nvk_cs_vram_sysmembar() ? SYSMEMBAR_DISABLE_FALSE
++                                                      : SYSMEMBAR_DISABLE_TRUE,
++      });
++      P_INLINE_ARRAY(p, dw, n);
++      dw += n;
++      dst_addr += n * 4;
++      left -= n;
++   }
++}
++
+ static VkResult
+ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
+                    const struct nvk_shader *shader,
+@@ -202,14 +279,42 @@
+     */
+    assert(root_size % min_cbuf_alignment == 0);
+ 
+-   void *root_desc_map;
++   uint32_t cs_vram = nvk_cs_vram_mode();
++   bool hoist = false;
++   if (cs_vram == 3) {
++      struct nvk_compute_state *hcs = &cmd->state.cs;
++      hoist = shader != NULL && hcs->hb_end != NULL &&
++              cmd->push.end == hcs->hb_end &&
++              cmd->push.start == hcs->hb_push_start &&
++              nvk_cmd_buffer_last_subchannel(cmd) == SUBC_NV90C0;
++      nvk_cs_hoist_stat(hoist);
++      if (hoist) {
++         cmd->push.end = hcs->hb_start;
++         cmd->push.last_hdr = hcs->hb_last_hdr;
++         cmd->push.last_hdr_dw = hcs->hb_last_hdr_dw;
++         hcs->hb_end = NULL;
++         cs_vram = 2;
++      } else {
++         cs_vram = 0;
++      }
++   }
+    uint64_t root_desc_addr;
+-   result = nvk_cmd_buffer_upload_alloc(cmd, root_size, min_cbuf_alignment,
+-                                        &root_desc_addr, &root_desc_map);
+-   if (unlikely(result != VK_SUCCESS))
+-      return result;
+-
+-   memcpy(root_desc_map, root, root_size);
++   if (cs_vram) {
++      result = nvk_cmd_buffer_vram_alloc(cmd, root_size, min_cbuf_alignment,
++                                         &root_desc_addr);
++      if (unlikely(result != VK_SUCCESS))
++         return result;
++      nvk_cmd_i2m_compute(cmd, root_desc_addr, root, root_size,
++                          !hoist && (shader == NULL || cs_vram < 2));
++   } else {
++      void *root_desc_map;
++      result = nvk_cmd_buffer_upload_alloc(cmd, root_size, min_cbuf_alignment,
++                                           &root_desc_addr, &root_desc_map);
++      if (unlikely(result != VK_SUCCESS))
++         return result;
++
++      memcpy(root_desc_map, root, root_size);
++   }
+ 
+    uint64_t qmd_addr = 0;
+    if (shader != NULL) {
+@@ -258,18 +363,31 @@
+       assert(qmd_size_B <= sizeof(qmd));
+       nak_fill_qmd(&pdev->info, &shader->info, &qmd_info, qmd, qmd_size_B);
+ 
+-      void *qmd_map;
+-      result = nvk_cmd_buffer_alloc_qmd(cmd, qmd_size_B, 0x100,
+-                                        &qmd_addr, &qmd_map);
+-      if (unlikely(result != VK_SUCCESS))
+-         return result;
+-
+-      memcpy(qmd_map, qmd, qmd_size_B);
+-      cmd->state.cs.gdq_qmd_map = qmd_map;
++      void *qmd_map = NULL;
++      if (cs_vram >= 2) {
++         result = nvk_cmd_buffer_vram_alloc(cmd, qmd_size_B, 0x100, &qmd_addr);
++         if (unlikely(result != VK_SUCCESS))
++            return result;
++         nvk_cmd_i2m_compute(cmd, qmd_addr, qmd, qmd_size_B, !hoist);
++         if (hoist) {
++            struct nvk_compute_state *hcs = &cmd->state.cs;
++            struct nv_push *hp = nvk_cmd_buffer_push(cmd, hcs->hb_n);
++            nv_push_raw(hp, hcs->hb_dw, hcs->hb_n);
++         }
++         cmd->state.cs.gdq_qmd_map = NULL;
++      } else {
++         result = nvk_cmd_buffer_alloc_qmd(cmd, qmd_size_B, 0x100,
++                                           &qmd_addr, &qmd_map);
++         if (unlikely(result != VK_SUCCESS))
++            return result;
++
++         memcpy(qmd_map, qmd, qmd_size_B);
++         cmd->state.cs.gdq_qmd_map = qmd_map;
++      }
+ 
+       static int dump_qmd = -1;
+       if (dump_qmd < 0) dump_qmd = nvmtl_cfg_getenv("NVK_DUMP_QMD") != NULL;
+-      if (dump_qmd) {
++      if (dump_qmd && qmd_map != NULL) {
+          const uint8_t *b = qmd_map; fprintf(stderr, "QMD @%#llx size %u:", (unsigned long long)qmd_addr, (unsigned)qmd_size_B);
+          for (unsigned i = 0; i < qmd_size_B + 128; i++) fprintf(stderr, "%s%02x", (i % 32) ? "" : "\n  ", b[i]);
+          fprintf(stderr, "\n");
+@@ -546,6 +664,21 @@
+    const uint32_t gdq_fence = (!cs->gdq_chain_open && cmd->push.start == cs->gdq_fence_start &&
+                                cmd->push.end == cs->gdq_fence_end) ? cs->gdq_fence_src : 0;
+ 
++   uint32_t crumb_id = 0;
++   if (nvmtl_nvk_crumb_map != NULL) {
++      crumb_id = nvmtl_nvk_crumb_next(cmd, cmd->crumb_n++);
++      struct nv_push *sp = nvk_cmd_buffer_push(cmd, 7);
++      P_IMMD(sp, NVA0C0, WAIT_FOR_IDLE, 0);
++      P_MTHD(sp, NV90C0, SET_REPORT_SEMAPHORE_A);
++      P_NV90C0_SET_REPORT_SEMAPHORE_A(sp, (nvmtl_nvk_crumb_va + 4) >> 32);
++      P_NV90C0_SET_REPORT_SEMAPHORE_B(sp, nvmtl_nvk_crumb_va + 4);
++      P_NV90C0_SET_REPORT_SEMAPHORE_C(sp, crumb_id);
++      P_NV90C0_SET_REPORT_SEMAPHORE_D(sp, {
++         .operation = OPERATION_RELEASE,
++         .structure_size = STRUCTURE_SIZE_ONE_WORD,
++      });
++   }
++
+    struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
+    P_MTHD(p, NVA0C0, SEND_PCAS_A);
+    P_NVA0C0_SEND_PCAS_A(p, qmd_addr >> 8);
+@@ -571,6 +704,20 @@
+    cs->gdq_push_after_bar = NULL;
+    cs->gdq_chain_fence = gdq_fence;
+    cs->gdq_res_n = 0;
++
++   if (nvmtl_nvk_crumb_map != NULL && crumb_id != 0) {
++      const uint32_t id = crumb_id;
++      struct nv_push *cp = nvk_cmd_buffer_push(cmd, 7);
++      P_IMMD(cp, NVA0C0, WAIT_FOR_IDLE, 0);
++      P_MTHD(cp, NV90C0, SET_REPORT_SEMAPHORE_A);
++      P_NV90C0_SET_REPORT_SEMAPHORE_A(cp, nvmtl_nvk_crumb_va >> 32);
++      P_NV90C0_SET_REPORT_SEMAPHORE_B(cp, nvmtl_nvk_crumb_va);
++      P_NV90C0_SET_REPORT_SEMAPHORE_C(cp, id);
++      P_NV90C0_SET_REPORT_SEMAPHORE_D(cp, {
++         .operation = OPERATION_RELEASE,
++         .structure_size = STRUCTURE_SIZE_ONE_WORD,
++      });
++   }
+ }
+ 
+ void
+--- a/src/nouveau/vulkan/nvk_cmd_pool.c
++++ b/src/nouveau/vulkan/nvk_cmd_pool.c
+@@ -39,6 +39,18 @@
+ 
+ 
+ 
++   /* CPU-written dispatch records are read repeatedly by the compute engine.
++    * Keep the one-shot push stream in GART. */
++   if (!force_gart && debug_get_bool_option("NVK_CROSSOVER_LOCAL_RECORDS", false)) {
++      result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &pool->vk.base,
++                                         NVK_CMD_MEM_SIZE, 0,
++                                         NVKMD_MEM_LOCAL | NVKMD_MEM_BAR,
++                                         NVKMD_MEM_MAP_WR, &mem->mem);
++      if (result == VK_SUCCESS) {
++         *mem_out = mem;
++         return VK_SUCCESS;
++      }
++   }
+    uint32_t flags = nvk_b80_gart_flags();
+    if (force_gart)
+       assert(flags & NVKMD_MEM_GART);
+@@ -119,6 +131,7 @@
+    list_inithead(&pool->free_mem);
+    list_inithead(&pool->free_gart_mem);
+    list_inithead(&pool->free_qmd);
++   list_inithead(&pool->free_vram_mem);
+ 
+    *pCmdPool = nvk_cmd_pool_to_handle(pool);
+ 
+@@ -141,6 +154,49 @@
+    list_for_each_entry_safe(struct nvk_cmd_qmd, qmd, &pool->free_qmd, link)
+       nvk_cmd_qmd_destroy(pool, qmd);
+    list_inithead(&pool->free_qmd);
++
++   list_for_each_entry_safe(struct nvk_cmd_mem, mem, &pool->free_vram_mem, link)
++      nvk_cmd_mem_destroy(pool, mem);
++   list_inithead(&pool->free_vram_mem);
++}
++
++VkResult
++nvk_cmd_pool_alloc_vram_mem(struct nvk_cmd_pool *pool,
++                            struct nvk_cmd_mem **mem_out)
++{
++   struct nvk_device *dev = nvk_cmd_pool_device(pool);
++
++   if (!list_is_empty(&pool->free_vram_mem)) {
++      struct nvk_cmd_mem *mem =
++         list_first_entry(&pool->free_vram_mem, struct nvk_cmd_mem, link);
++      list_del(&mem->link);
++      *mem_out = mem;
++      return VK_SUCCESS;
++   }
++
++   struct nvk_cmd_mem *mem = vk_zalloc(&pool->vk.alloc, sizeof(*mem), 8,
++                                       VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (mem == NULL)
++      return vk_error(pool, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   VkResult result = nvkmd_dev_alloc_mem(dev->nvkmd, &pool->vk.base,
++                                         NVK_CMD_MEM_SIZE, 0,
++                                         NVKMD_MEM_LOCAL, &mem->mem);
++   if (result != VK_SUCCESS) {
++      vk_free(&pool->vk.alloc, mem);
++      return result;
++   }
++
++   *mem_out = mem;
++   return VK_SUCCESS;
++}
++
++void
++nvk_cmd_pool_free_vram_mem_list(struct nvk_cmd_pool *pool,
++                                struct list_head *mem_list)
++{
++   list_splicetail(mem_list, &pool->free_vram_mem);
++   list_inithead(mem_list);
+ }
+ 
+ VkResult
+--- a/src/nouveau/vulkan/nvk_cmd_pool.h
++++ b/src/nouveau/vulkan/nvk_cmd_pool.h
+@@ -38,6 +38,7 @@
+    struct list_head free_mem;
+    struct list_head free_gart_mem;
+    struct list_head free_qmd;
++   struct list_head free_vram_mem;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(nvk_cmd_pool, vk.base, VkCommandPool,
+@@ -61,4 +62,8 @@
+                                      struct list_head *mem_list);
+ void nvk_cmd_pool_free_qmd_list(struct nvk_cmd_pool *pool,
+                                 struct list_head *mem_list);
++VkResult nvk_cmd_pool_alloc_vram_mem(struct nvk_cmd_pool *pool,
++                                     struct nvk_cmd_mem **mem_out);
++void nvk_cmd_pool_free_vram_mem_list(struct nvk_cmd_pool *pool,
++                                     struct list_head *mem_list);
+ #endif /* NVK_CMD_POOL_H */
+--- a/src/nouveau/vulkan/nvk_descriptor_set.c
++++ b/src/nouveau/vulkan/nvk_descriptor_set.c
+@@ -20,6 +20,7 @@
+ #include "util/format/u_format.h"
+ 
+ #include "clb097.h"
++#include "nvmtl_cfg.h"
+ 
+ static inline uint32_t
+ align_u32(uint32_t v, uint32_t a)
+@@ -751,8 +752,14 @@
+             return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+          }
+       } else {
++         static int bar = -1;
++         if (bar < 0) {
++            const char *e = nvmtl_cfg_getenv("NVK_DESC_POOL_BAR");
++            bar = e ? atoi(e) : 1;
++         }
+          result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &dev->vk.base,
+-                                             mem_size, 0, NVKMD_MEM_LOCAL,
++                                             mem_size, 0,
++                                             NVKMD_MEM_LOCAL | (bar ? NVKMD_MEM_BAR : 0),
+                                              NVKMD_MEM_MAP_WR, &pool->mem);
+          if (result != VK_SUCCESS) {
+             nvk_destroy_descriptor_pool(dev, pAllocator, pool);
+--- a/src/nouveau/vulkan/nvk_descriptor_table.c
++++ b/src/nouveau/vulkan/nvk_descriptor_table.c
+@@ -8,6 +8,7 @@
+ #include "nvk_physical_device.h"
+ 
+ #include <sys/mman.h>
++#include "nvmtl_cfg.h"
+ 
+ static VkResult
+ nvk_descriptor_table_grow_locked(struct nvk_device *dev,
+@@ -68,7 +69,13 @@
+    assert(util_is_power_of_two_nonzero(min_descriptor_count));
+    assert(util_is_power_of_two_nonzero(max_descriptor_count));
+ 
+-   result = nvk_mem_arena_init(dev, &table->arena, NVKMD_MEM_LOCAL,
++   static int bar = -1;
++   if (bar < 0) {
++      const char *e = nvmtl_cfg_getenv("NVK_DESC_TABLE_BAR");
++      bar = e ? atoi(e) : 1;
++   }
++   result = nvk_mem_arena_init(dev, &table->arena,
++                               NVKMD_MEM_LOCAL | (bar ? NVKMD_MEM_BAR : 0),
+                                NVKMD_MEM_MAP_WR, true /* contiguous */,
+                                max_descriptor_count * descriptor_size);
+    if (result != VK_SUCCESS)
+--- a/src/nouveau/vulkan/nvk_device.c
++++ b/src/nouveau/vulkan/nvk_device.c
+@@ -297,6 +297,14 @@
+       memset(dev->zero_page->map, 0, 0x1000);
+       nvkmd_mem_sync_map_to_gpu(dev->zero_page, 0, 0x1000);
+       nvkmd_mem_unmap(dev->zero_page, 0);
++
++      if (getenv("NVK_DISPATCH_CRUMBS") &&
++          nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &pdev->vk.base, 0x1000, 0, NVKMD_MEM_GART,
++                                     NVKMD_MEM_MAP_RDWR, &dev->crumbs) == VK_SUCCESS) {
++         memset(dev->crumbs->map, 0, 0x1000);
++         nvmtl_nvk_crumb_map = dev->crumbs->map;
++         nvmtl_nvk_crumb_va = dev->crumbs->va->addr;
++      }
+ 
+       result = nvk_descriptor_table_init(dev, &dev->images,
+                                          sizeof(struct nil_descriptor),
+@@ -453,6 +461,7 @@
+    nvk_descriptor_table_finish(dev, &dev->images);
+ fail_zero_page:
+    nvkmd_mem_unref(dev->zero_page);
++   if (dev->crumbs) nvkmd_mem_unref(dev->crumbs);
+ fail_upload:
+    nvk_upload_queue_finish(dev, &dev->upload);
+ fail_nvkmd:
+--- a/src/nouveau/vulkan/nvk_device.h
++++ b/src/nouveau/vulkan/nvk_device.h
+@@ -53,6 +53,7 @@
+ 
+    struct nvk_layer_dispatch_tables layer_dispatch;
+    struct nvkmd_mem *zero_page;
++   struct nvkmd_mem *crumbs;
+    struct nvk_descriptor_table images;
+    struct nvk_descriptor_table samplers;
+    struct nvk_edb_bview_cache edb_bview_cache;
+--- a/src/nouveau/vulkan/nvk_device_memory.c
++++ b/src/nouveau/vulkan/nvk_device_memory.c
+@@ -9,6 +9,8 @@
+ #include "nvk_image.h"
+ #include "nvk_physical_device.h"
+ #include "nvkmd/nvkmd.h"
++#include "nvkmd/nvrm/nvkmd_nvrm.h"
++#include "nvk_cmd_buffer.h"
+ 
+ #include "util/u_atomic.h"
+ 
+@@ -633,3 +635,71 @@
+    /* Addresses are replayed at buffer and image creation, not memory. */
+    return 0;
+ }
++
++__attribute__((visibility("default"))) int
++nvmtl_nvk_memory_twin(void *handle, uint64_t *addr_out, uint64_t *shadow_out)
++{
++   VK_FROM_HANDLE(nvk_device_memory, mem, (VkDeviceMemory)(uintptr_t)handle);
++   if (mem == NULL || mem->mem == NULL || mem->mem->va == NULL)
++      return -1;
++   uint64_t shadow = 0;
++   if (nvkmd_nvrm_mem_twin(mem->mem, &shadow) != VK_SUCCESS)
++      return -2;
++   *addr_out = mem->mem->va->addr;
++   *shadow_out = shadow;
++   return 0;
++}
++
++__attribute__((visibility("default"))) int
++nvmtl_nvk_memory_untwin_range(void *handle, uint64_t offset, uint64_t size)
++{
++   VK_FROM_HANDLE(nvk_device_memory, mem, (VkDeviceMemory)(uintptr_t)handle);
++   if (mem == NULL || mem->mem == NULL)
++      return -1;
++   return nvkmd_nvrm_mem_untwin_range(mem->mem, offset, size) == VK_SUCCESS ? 0 : -2;
++}
++
++__attribute__((visibility("default"))) int
++nvmtl_nvk_memory_untwin(void *handle)
++{
++   VK_FROM_HANDLE(nvk_device_memory, mem, (VkDeviceMemory)(uintptr_t)handle);
++   if (mem == NULL || mem->mem == NULL)
++      return -1;
++   return nvkmd_nvrm_mem_untwin(mem->mem) == VK_SUCCESS ? 0 : -2;
++}
++
++__attribute__((visibility("default"))) void
++nvmtl_nvk_cmd_copy_va(VkCommandBuffer commandBuffer, uint32_t n,
++                      const uint64_t *src, const uint64_t *dst, const uint64_t *size)
++{
++   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
++   VkDeviceMemoryCopyKHR regions[32];
++   while (n > 0) {
++      const uint32_t k = MIN2(n, 32);
++      for (uint32_t i = 0; i < k; i++) {
++         memset(&regions[i], 0, sizeof(regions[i]));
++         regions[i].srcRange.address = src[i];
++         regions[i].srcRange.size = size[i];
++         regions[i].dstRange.address = dst[i];
++         regions[i].dstRange.size = size[i];
++      }
++      const VkCopyDeviceMemoryInfoKHR info = {
++         .regionCount = k,
++         .pRegions = regions,
++      };
++      nvk_cmd_copy_memory_ce(cmd, &info);
++      src += k;
++      dst += k;
++      size += k;
++      n -= k;
++   }
++}
++
++__attribute__((visibility("default"))) uint64_t
++nvmtl_nvk_memory_address(void *handle)
++{
++   VK_FROM_HANDLE(nvk_device_memory, mem, (VkDeviceMemory)(uintptr_t)handle);
++   if (mem == NULL || mem->mem == NULL || mem->mem->va == NULL)
++      return 0;
++   return mem->mem->va->addr;
++}
+--- a/src/nouveau/vulkan/nvk_instance.c
++++ b/src/nouveau/vulkan/nvk_instance.c
+@@ -32,6 +32,9 @@
+ }
+ 
+ static const struct vk_instance_extension_table instance_extensions = {
++#ifdef VK_USE_PLATFORM_METAL_EXT
++   .EXT_metal_surface = true,
++#endif
+ #ifdef NVK_USE_WSI_PLATFORM
+    .KHR_get_surface_capabilities2 = true,
+    .KHR_surface = true,
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -1685,12 +1685,15 @@
+    if (pdev->info.vram_size_B > 0) {
+       uint32_t vram_heap_idx = pdev->mem_heap_count++;
+       uint32_t bar_heap_idx = vram_heap_idx;
++      /* For CrossOver's split-memory policy, expose host-visible memory only
++       * from sysmem. VKD3D otherwise prefers the BAR for UPLOAD buffers. */
++      bool expose_bar = !debug_get_bool_option("NVK_CROSSOVER_SPLIT_MEMORY", false);
+       pdev->mem_heaps[vram_heap_idx] = (struct nvk_memory_heap) {
+          .size = pdev->info.vram_size_B,
+          .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
+       };
+ 
+-      if (pdev->info.bar_size_B > 0 &&
++      if (expose_bar && pdev->info.bar_size_B > 0 &&
+           pdev->info.bar_size_B < pdev->info.vram_size_B &&
+           pdev->info.cls_eng3d >= MAXWELL_A) {
+          bar_heap_idx = pdev->mem_heap_count++;
+@@ -1709,7 +1712,7 @@
+          .heapIndex = vram_heap_idx,
+       };
+ 
+-      if (pdev->info.cls_eng3d >= MAXWELL_A) {
++      if (expose_bar && pdev->info.cls_eng3d >= MAXWELL_A) {
+          pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType) {
+             .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+--- a/src/nouveau/vulkan/nvk_physical_device.h
++++ b/src/nouveau/vulkan/nvk_physical_device.h
+@@ -106,7 +106,7 @@
+ #if defined(VK_USE_PLATFORM_WAYLAND_KHR) || \
+     defined(VK_USE_PLATFORM_XCB_KHR) || \
+     defined(VK_USE_PLATFORM_XLIB_KHR) || \
+-    defined(VK_USE_PLATFORM_DISPLAY_KHR)
++    defined(VK_USE_PLATFORM_DISPLAY_KHR) || defined(VK_USE_PLATFORM_METAL_EXT)
+ #define NVK_USE_WSI_PLATFORM
+ #endif
+ 
+--- a/src/nouveau/vulkan/nvk_shader.c
++++ b/src/nouveau/vulkan/nvk_shader.c
+@@ -86,10 +86,13 @@
+ 
+    const char *as_s = getenv("NVMTL_NAK_ARR_SCRATCH");
+    const uint64_t as_off = (as_s != NULL && as_s[0] == '0') ? 1 : 0;
++   const char *nd_s = getenv("NVMTL_NO_DEMOTE");
++   const uint64_t no_demote = (nd_s != NULL && nd_s[0] == '1') ? 1 : 0;
+    return (no_cbufs ? 1 << 12 : 0)
+       | (use_edb_buffer_views ? 1 << 13 : 0)
+       | (instance->drirc.misc.ssbo_align_4b ? 1 << 14 : 0)
+       | (as_off << 15)
++      | (no_demote << 16)
+       | (nak_flags << 48);
+ }
+ 
+@@ -164,6 +167,21 @@
+    };
+ }
+ 
++static bool
++nvmtl_drop_demote_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   switch (intr->intrinsic) {
++   case nir_intrinsic_demote:
++   case nir_intrinsic_demote_if:
++   case nir_intrinsic_terminate:
++   case nir_intrinsic_terminate_if:
++      nir_instr_remove(&intr->instr);
++      return true;
++   default:
++      return false;
++   }
++}
++
+ static void
+ nvk_preprocess_nir(struct vk_physical_device *vk_pdev,
+                    nir_shader *nir,
+@@ -177,6 +195,13 @@
+       .primitive_id = nir->info.stage == MESA_SHADER_FRAGMENT,
+    };
+    nir_lower_sysvals_to_varyings(nir, &sysvals_opts);
++
++   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
++      const char *nd = getenv("NVMTL_NO_DEMOTE");
++      if (nd != NULL && nd[0] == '1')
++         NIR_PASS(_, nir, nir_shader_intrinsics_pass, nvmtl_drop_demote_instr,
++                  nir_metadata_control_flow, NULL);
++   }
+ 
+    nak_preprocess_nir(nir, pdev->nak);
+ 
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.h
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
+@@ -503,6 +503,19 @@
+ 
+ uint32_t nvkmd_nvrm_surface_dirty(struct nvkmd_dev *dev, uint32_t surfaceID, uint32_t plane);
+ uint32_t nvmtl_nvk_surface_dirty(VkDevice device, uint32_t surfaceID, uint32_t plane);
++uint64_t nvmtl_nvk_last_wseq(void);
++uint64_t nvmtl_nvk_last_fault_addr(void);
++uint64_t nvmtl_nvk_memory_address(void *vk_device_memory);
++int nvmtl_nvk_memory_twin(void *vk_device_memory, uint64_t *addr_out, uint64_t *shadow_out);
++int nvmtl_nvk_memory_untwin_range(void *vk_device_memory, uint64_t offset, uint64_t size);
++int nvmtl_nvk_memory_untwin(void *vk_device_memory);
++void nvmtl_nvk_cmd_copy_va(VkCommandBuffer commandBuffer, uint32_t n,
++                           const uint64_t *src, const uint64_t *dst, const uint64_t *size);
++extern volatile uint32_t *nvmtl_nvk_crumb_map;
++extern uint64_t nvmtl_nvk_crumb_va;
++uint32_t nvmtl_nvk_crumb_next(const void *cb, uint32_t index_in_cb);
++uint32_t nvmtl_nvk_crumb_now(void);
++void nvmtl_nvk_crumb_report(void);   /* nvkmd_nvrm_ctx.c: the sequence the last submission signals (the Metal plugin's device-loss record) */
+ 
+ 
+ 
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
+@@ -81,7 +81,13 @@
+    NvHandle hMemoryPhys;
+    bool isSystemMem;
+    void *hostPtr;
+-};
++   struct nvkmd_mem *twinVram;
++   struct nvkmd_va *twinShadow;
++};
++
++VkResult nvkmd_nvrm_mem_twin(struct nvkmd_mem *mem, uint64_t *shadow_addr_out);
++VkResult nvkmd_nvrm_mem_untwin_range(struct nvkmd_mem *mem, uint64_t offset_B, uint64_t size_B);
++VkResult nvkmd_nvrm_mem_untwin(struct nvkmd_mem *mem);
+ 
+ NVKMD_DECL_SUBCLASS(mem, nvrm);
+ 
+@@ -117,6 +123,9 @@
+    struct nvkmd_va base;
+    NvHandle hMemoryPhys;
+    NvHandle hMemoryVirt;
++   NvHandle hSink;
++   int arena;
++   uint64_t sinkOff, sinkRange;
+ };
+ 
+ NVKMD_DECL_SUBCLASS(va, nvrm);
+@@ -294,4 +303,6 @@
+    rm->nodeName = pdev->devName;
+ }
+ 
++
++void nvkmd_nvrm_fault_explain(uint64_t fault_addr, const uint64_t *shader_va, unsigned nshader);   /* nvkmd_nvrm_va.c: what the faulting VA is */
+ #endif
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
+@@ -281,6 +281,41 @@
+    return __atomic_load_n(s->sem, __ATOMIC_ACQUIRE) >= seq;
+ }
+ 
++/* The sequence number the last submission signals: the Metal plugin records it per command buffer, so "channel
++ * FAULTED at sem N of N+1" names the command buffer (and its kernels) that faulted. */
++static uint64_t nvmtl_nvk_diag_last_wseq;
++volatile uint32_t *nvmtl_nvk_crumb_map;
++uint64_t nvmtl_nvk_crumb_va;
++#define NVMTL_NVK_CRUMBS 65536
++static struct { const void *cb; uint32_t index; } nvmtl_nvk_crumbs[NVMTL_NVK_CRUMBS];
++static uint32_t nvmtl_nvk_crumb_counter;
++__attribute__((visibility("default"))) uint32_t nvmtl_nvk_crumb_now(void) { return __atomic_load_n(&nvmtl_nvk_crumb_counter, __ATOMIC_RELAXED); }
++uint32_t nvmtl_nvk_crumb_next(const void *cb, uint32_t index_in_cb)
++{
++   uint32_t id = __atomic_add_fetch(&nvmtl_nvk_crumb_counter, 1, __ATOMIC_RELAXED);
++   nvmtl_nvk_crumbs[id % NVMTL_NVK_CRUMBS].cb = cb;
++   nvmtl_nvk_crumbs[id % NVMTL_NVK_CRUMBS].index = index_in_cb;
++   return id;
++}
++void nvmtl_nvk_crumb_report(void)
++{
++   if (nvmtl_nvk_crumb_map == NULL) {
++      fprintf(stderr, "nvrm: no dispatch crumbs (NVK_DISPATCH_CRUMBS unset)\n");
++      return;
++   }
++   const uint32_t done = nvmtl_nvk_crumb_map[0], started = nvmtl_nvk_crumb_map[1], issued = __atomic_load_n(&nvmtl_nvk_crumb_counter, __ATOMIC_RELAXED);
++   fprintf(stderr, "nvrm: dispatch crumbs: last completed %u of %u issued; last STARTED %u%s\n", done, issued, started,
++           started > done ? " <- the dispatch running when the channel faulted (each crumb waits for idle, so exactly one runs)" : "");
++   if (started > done)
++      fprintf(stderr, "nvrm:   FAULTING crumb %u = VkCommandBuffer %p dispatch #%u\n", started, nvmtl_nvk_crumbs[started % NVMTL_NVK_CRUMBS].cb, nvmtl_nvk_crumbs[started % NVMTL_NVK_CRUMBS].index);
++   for (uint32_t id = done > 2 ? done - 2 : 1; id <= done + 6 && id <= issued; id++) {
++      if (id == 0) continue;
++      fprintf(stderr, "nvrm:   crumb %u = VkCommandBuffer %p dispatch #%u%s\n", id, nvmtl_nvk_crumbs[id % NVMTL_NVK_CRUMBS].cb,
++              nvmtl_nvk_crumbs[id % NVMTL_NVK_CRUMBS].index, id == done ? " (completed)" : id == done + 1 ? " (the next in issue order; the faulting one if in the same command buffer)" : "");
++   }
++}
++__attribute__((visibility("default"))) uint64_t nvmtl_nvk_last_wseq(void) { return nvmtl_nvk_diag_last_wseq; }
++
+ static void
+ nvrm_gsub_fault_info(struct nvkmd_nvrm_exec_ctx *ctx)
+ {
+@@ -293,6 +328,7 @@
+    fprintf(stderr, "nvrm: MMU fault info (rc %d): addr 0x%08x%08x type 0x%x \"%s\" compute shader VA 0x%llx\n", frc,
+            fi.addrHi, fi.addrLo, fi.faultType, fi.faultString,
+            (unsigned long long)fi.shaderProgramVA[NV906F_CTRL_MMU_FAULT_SHADER_TYPE_COMPUTE]);
++   if (frc == 0) nvkmd_nvrm_fault_explain(((uint64_t)fi.addrHi << 32) | fi.addrLo, (const uint64_t *)fi.shaderProgramVA, NV906F_CTRL_MMU_FAULT_SHADER_TYPES); nvmtl_nvk_crumb_report();
+ }
+ 
+ 
+@@ -923,7 +959,7 @@
+    if (r != VK_SUCCESS)
+       return r;
+ 
+-   ctx->wSeq++;
++   ctx->wSeq++; nvmtl_nvk_diag_last_wseq = ctx->wSeq;
+    write_l2_sysmem_tail(&ctx->push);
+    write_semaphore_release(&ctx->push, ctx->sem->va->addr, ctx->wSeq, true);
+    const struct nvkmd_ctx_exec seg = {
+@@ -1092,7 +1128,7 @@
+    if (ctx->gsub)
+       return nvrm_gsub_submit(ctx, log_obj);
+ 
+-   ctx->wSeq++;
++   ctx->wSeq++; nvmtl_nvk_diag_last_wseq = ctx->wSeq;
+ 
+    write_l2_sysmem_tail(&ctx->push);
+    write_semaphore_release(&ctx->push, semAdrGpu, ctx->wSeq, true);
+@@ -1127,6 +1163,7 @@
+          fprintf(stderr, "nvrm: channel FAULTED after %ld ms (error notifier status 0x%x -> 0x%x, info32 0x%x): addr 0x%08x%08x type 0x%x \"%s\" compute shader VA 0x%llx (rc %d)\n",
+                  fms, baseStatus, (unsigned)errN->status, (unsigned)errN->info32, fi.addrHi, fi.addrLo, fi.faultType, fi.faultString,
+                  (unsigned long long)fi.shaderProgramVA[NV906F_CTRL_MMU_FAULT_SHADER_TYPE_COMPUTE], frc);
++         if (frc == 0) nvkmd_nvrm_fault_explain(((uint64_t)fi.addrHi << 32) | fi.addrLo, (const uint64_t *)fi.shaderProgramVA, NV906F_CTRL_MMU_FAULT_SHADER_TYPES); nvmtl_nvk_crumb_report();
+          return vk_errorf(log_obj, VK_ERROR_DEVICE_LOST, "NVRM channel faulted");
+       }
+       struct timespec t1; clock_gettime(CLOCK_MONOTONIC, &t1);
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
+@@ -380,11 +380,91 @@
+    struct NvRmApi rm;
+    nvkmd_nvrm_dev_api_ctl(pdev, &rm);
+ 
++   if (mem->twinShadow != NULL)
++      nvkmd_va_free(mem->twinShadow);
+    nvkmd_va_free(mem->base.va);
+    nvRmApiFree(&rm, mem->hMemoryPhys);
++   if (mem->twinVram != NULL)
++      nvkmd_mem_unref(mem->twinVram);
+    FREE(mem);
+ }
+ 
++VkResult
++nvkmd_nvrm_mem_twin(struct nvkmd_mem *_mem, uint64_t *shadow_addr_out)
++{
++   struct nvkmd_nvrm_mem *mem = nvkmd_nvrm_mem(_mem);
++   if (!mem->isSystemMem || mem->twinVram != NULL || mem->twinShadow != NULL || _mem->va == NULL)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   const uint64_t size_B = _mem->size_B;
++   struct nvkmd_mem *vram = NULL;
++   VkResult r = nvkmd_dev_alloc_mem(_mem->dev, NULL, size_B, 0, NVKMD_MEM_LOCAL, &vram);
++   if (r != VK_SUCCESS)
++      return r;
++
++   struct nvkmd_va *shadow = NULL;
++   r = nvkmd_dev_alloc_va(_mem->dev, NULL, _mem->va->flags, 0, size_B,
++                          _mem->dev->pdev->bind_align_B, 0, &shadow);
++   if (r != VK_SUCCESS) {
++      nvkmd_mem_unref(vram);
++      return r;
++   }
++   r = nvkmd_va_bind_mem(shadow, NULL, 0, _mem, 0, size_B);
++   if (r != VK_SUCCESS) {
++      nvkmd_va_free(shadow);
++      nvkmd_mem_unref(vram);
++      return r;
++   }
++
++   r = nvkmd_va_unbind(_mem->va, NULL, 0, size_B);
++   if (r == VK_SUCCESS)
++      r = nvkmd_va_bind_mem(_mem->va, NULL, 0, vram, 0, size_B);
++   if (r != VK_SUCCESS) {
++      (void)nvkmd_va_bind_mem(_mem->va, NULL, 0, _mem, 0, size_B);
++      nvkmd_va_free(shadow);
++      nvkmd_mem_unref(vram);
++      return r;
++   }
++
++   mem->twinVram = vram;
++   mem->twinShadow = shadow;
++   *shadow_addr_out = shadow->addr;
++   return VK_SUCCESS;
++}
++
++
++VkResult
++nvkmd_nvrm_mem_untwin_range(struct nvkmd_mem *_mem, uint64_t offset_B, uint64_t size_B)
++{
++   struct nvkmd_nvrm_mem *mem = nvkmd_nvrm_mem(_mem);
++   if (mem->twinVram == NULL || _mem->va == NULL || offset_B + size_B > _mem->size_B)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   const uint64_t end_B = offset_B + size_B, all_B = _mem->size_B;
++   VkResult r = nvkmd_va_unbind(_mem->va, NULL, 0, all_B);
++   if (r == VK_SUCCESS && offset_B > 0)
++      r = nvkmd_va_bind_mem(_mem->va, NULL, 0, mem->twinVram, 0, offset_B);
++   if (r == VK_SUCCESS)
++      r = nvkmd_va_bind_mem(_mem->va, NULL, offset_B, _mem, offset_B, size_B);
++   if (r == VK_SUCCESS && end_B < all_B)
++      r = nvkmd_va_bind_mem(_mem->va, NULL, end_B, mem->twinVram, end_B, all_B - end_B);
++   return r;
++}
++
++VkResult
++nvkmd_nvrm_mem_untwin(struct nvkmd_mem *_mem)
++{
++   struct nvkmd_nvrm_mem *mem = nvkmd_nvrm_mem(_mem);
++   if (mem->twinVram == NULL || _mem->va == NULL)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   VkResult r = nvkmd_va_unbind(_mem->va, NULL, 0, _mem->size_B);
++   if (r == VK_SUCCESS)
++      r = nvkmd_va_bind_mem(_mem->va, NULL, 0, _mem, 0, _mem->size_B);
++   if (r != VK_SUCCESS)
++      return r;
++   nvkmd_mem_unref(mem->twinVram);
++   mem->twinVram = NULL;
++   return VK_SUCCESS;
++}
+ 
+ static void
+ nvkmd_nvrm_mem_free(struct nvkmd_mem *_mem)
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
+@@ -95,6 +95,13 @@
+ #include "ctrl/ctrl2080/ctrl2080mc.h"
+ #include "ctrl/ctrl2080/ctrl2080gpu.h"
+ #include "ctrl/ctrl2080/ctrl2080perf.h"
++#include "ctrl/ctrl2080/ctrl2080clk.h"
++#include "ctrl/ctrl2080/ctrl2080bus.h"
++#include <pthread.h>
++#include <unistd.h>
++#include <time.h>
++
++static void *nvkmd_nvrm_perfmon_thread(void *arg);
+ #include "../../nvmtl_cfg.h"
+ 
+ static uint8_t nvkmd_nvrm_sm_for_chipset(uint16_t chipset, uint32_t smVersion)
+@@ -554,7 +561,7 @@
+ 
+    pdev->base.dev_info.cls_vdec = 0;
+    pdev->base.dev_info.has_video = false;
+-   pdev->base.dev_info.has_transfer_queue = false;
++   pdev->base.dev_info.has_transfer_queue = nvrm610_on("XFERQ") && nvrm610_on("CECHAN");
+    pdev->base.dev_info.has_zcull_info = false;
+ 
+    strcpy(pdev->base.dev_info.device_name, getNameParams.gpuNameString.ascii);
+@@ -617,7 +624,19 @@
+          .duration = NV2080_CTRL_PERF_BOOST_DURATION_INFINITE,
+       };
+       NV_STATUS bs = nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_PERF_BOOST, &bp, sizeof bp);
+-      if (nvkmd_nvrm_diag_on()) fprintf(stderr, "nvrm: PERF_BOOST flags 0x%x INFINITE rc 0x%x\n", (unsigned)bp.flags, (unsigned)bs);
++      if (nvkmd_nvrm_diag_on() || getenv("NVK_PERFMON")) fprintf(stderr, "nvrm: PERF_BOOST flags 0x%x INFINITE rc 0x%x\n", (unsigned)bp.flags, (unsigned)bs);
++   }
++
++   {
++      const char *pm = getenv("NVK_PERFMON");
++      static int started;
++      if (pm && pm[0] == '1' && !started) {
++         pthread_t th;
++         if (pthread_create(&th, NULL, nvkmd_nvrm_perfmon_thread, pdev) == 0) {
++            started = 1;
++            pthread_detach(th);
++         }
++      }
+    }
+ 
+ 
+@@ -714,6 +733,65 @@
+    return result;
+ }
+ 
++static void *
++nvkmd_nvrm_perfmon_thread(void *arg)
++{
++   struct nvkmd_nvrm_pdev *pdev = arg;
++   struct NvRmApi rm;
++   nvkmd_nvrm_dev_api_ctl(pdev, &rm);
++   char path[512];
++   const char *td = getenv("TMPDIR");
++   snprintf(path, sizeof path, "%s/nvk-perfmon-%d.log", td && *td ? td : "/tmp", (int)getpid());
++   NV2080_CTRL_CLK_PMUMON_CLK_DOMAINS_GET_SAMPLES_PARAMS *clk = calloc(1, sizeof *clk);
++   NV2080_CTRL_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2_PARAMS *ut = calloc(1, sizeof *ut);
++   if (!clk || !ut) {
++      free(clk);
++      free(ut);
++      return NULL;
++   }
++   NV2080_CTRL_BUS_CLEAR_PEX_UTIL_COUNTERS_PARAMS pc = { .pexCounterMask = NV2080_CTRL_BUS_PEX_UTIL_COUNTER_TX_BYTES | NV2080_CTRL_BUS_PEX_UTIL_COUNTER_RX_BYTES };
++   NV_STATUS rpc = nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_BUS_CLEAR_PEX_UTIL_COUNTERS, &pc, sizeof pc);
++   uint32_t ptx = 0, prx = 0;
++   int pvalid = 0;
++   for (;;) {
++      NV2080_CTRL_BUS_GET_PEX_UTIL_COUNTERS_PARAMS px = { .pexCounterMask = NV2080_CTRL_BUS_PEX_UTIL_COUNTER_TX_BYTES | NV2080_CTRL_BUS_PEX_UTIL_COUNTER_RX_BYTES };
++      NV_STATUS rpx = nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS, &px, sizeof px);
++      const uint32_t tx = px.pexCounters[0], rx = px.pexCounters[1];
++      const uint32_t dtx = pvalid ? tx - ptx : 0, drx = pvalid ? rx - prx : 0;
++      ptx = tx; prx = rx; pvalid = rpx == NV_OK;
++      NV2080_CTRL_PERF_GET_CURRENT_PSTATE_PARAMS ps = { 0 };
++      NV_STATUS rps = nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE, &ps, sizeof ps);
++      memset(clk, 0, sizeof *clk);
++      NV_STATUS rck = nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_CLK_PMUMON_CLK_DOMAINS_GET_SAMPLES, clk, sizeof *clk);
++      const NV2080_CTRL_CLK_PMUMON_CLK_DOMAINS_SAMPLE *cs = NULL;
++      for (unsigned i = 0; rck == NV_OK && i < NV2080_CTRL_CLK_PMUMON_CLK_DOMAINS_SAMPLE_COUNT; i++)
++         if (clk->samples[i].super.timestamp && (!cs || clk->samples[i].super.timestamp > cs->super.timestamp))
++            cs = &clk->samples[i];
++      memset(ut, 0, sizeof *ut);
++      ut->type = NV2080_CTRL_GPUMON_SAMPLE_TYPE_PERFMON_UTIL;
++      ut->bufSize = sizeof ut->samples;
++      NV_STATUS rut = nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2, ut, sizeof *ut);
++      const NV2080_CTRL_PERF_GPUMON_PERFMON_UTIL_SAMPLE *us = NULL;
++      for (unsigned i = 0; rut == NV_OK && i < NV2080_CTRL_PERF_GPUMON_SAMPLE_COUNT_PERFMON_UTIL; i++)
++         if (ut->samples[i].base.timeStamp && (!us || ut->samples[i].base.timeStamp > us->base.timeStamp))
++            us = &ut->samples[i];
++      FILE *f = fopen(path, "a");
++      if (f) {
++         time_t now = time(NULL);
++         struct tm lt;
++         localtime_r(&now, &lt);
++         fprintf(f, "%02d:%02d:%02d pstate 0x%x rc 0x%x | gpc %u dram %u nvd %u kHz rc 0x%x | util gr %u fb %u rc 0x%x | pex tx %u rx %u per s raw %u %u rc 0x%x clr 0x%x\n",
++                 lt.tm_hour, lt.tm_min, lt.tm_sec, (unsigned)ps.currPstate, (unsigned)rps,
++                 cs ? (unsigned)cs->gpcClkFreqKHz : 0u, cs ? (unsigned)cs->dramClkFreqKHz : 0u, cs ? (unsigned)cs->nvdClkFreqKHz : 0u, (unsigned)rck,
++                 us ? (unsigned)us->gr.util : 0u, us ? (unsigned)us->fb.util : 0u, (unsigned)rut,
++                 (unsigned)dtx, (unsigned)drx, (unsigned)tx, (unsigned)rx, (unsigned)rpx, (unsigned)rpc);
++         fclose(f);
++      }
++      sleep(1);
++   }
++   return NULL;
++}
++
+ static void
+ nvkmd_nvrm_pdev_destroy(struct nvkmd_pdev *_pdev)
+ {
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
+@@ -13,6 +13,90 @@
+ #include <stdio.h>
+ 
+ #include "class/cl50a0.h"
++
++static void nvkmd_nvrm_va_trace_reserve(uint64_t addr, uint64_t size, uint32_t pte_kind);   /* below, with the other VA tracing */
++
++static int nvkmd_nvrm_sparse_guard_on(void)
++{
++   static int v = -1;
++   if (v < 0) { const char *e = getenv("NVK_SPARSE_GUARD"); v = e && *e && *e != '0'; }
++   return v;
++}
++
++#include "util/vma.h"
++#define NVKMD_NVRM_ARENA_MAX 64
++#define NVKMD_NVRM_ARENA_MIN_ALLOC (256ull << 20)
++static struct { NvHandle h; uint64_t base, size; struct util_vma_heap heap; } nvkmd_nvrm_arena[NVKMD_NVRM_ARENA_MAX];
++static unsigned nvkmd_nvrm_arena_n;
++static uint64_t nvkmd_nvrm_guard_bytes, nvkmd_nvrm_guard_n, nvkmd_nvrm_guard_refused;
++static pthread_mutex_t nvkmd_nvrm_arena_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static void nvkmd_nvrm_sparse_reserve_range(struct nvkmd_nvrm_pdev *pdev, struct NvRmApi *rm, uint64_t a, uint64_t sz)
++{
++   NvHandle h = 0;
++   NV_MEMORY_ALLOCATION_PARAMS p = {
++      .owner = pdev->hClient,
++      .type = NVOS32_TYPE_IMAGE,
++      .flags = NVOS32_ALLOC_FLAGS_VIRTUAL | NVOS32_ALLOC_FLAGS_SPARSE | NVOS32_ALLOC_FLAGS_FIXED_ADDRESS_ALLOCATE,
++      .size = sz,
++      .offset = a,
++      .hVASpace = pdev->hVaSpace,
++   };
++   if (nvRmApiAlloc(rm, pdev->hDevice, &h, NV50_MEMORY_VIRTUAL, &p) == NV_OK) {
++      nvkmd_nvrm_va_trace_reserve(a, sz, 0xffffffff);
++      if (sz >= NVKMD_NVRM_ARENA_MIN_ALLOC && nvkmd_nvrm_arena_n < NVKMD_NVRM_ARENA_MAX) {
++         unsigned i = nvkmd_nvrm_arena_n++;
++         nvkmd_nvrm_arena[i].h = h; nvkmd_nvrm_arena[i].base = a; nvkmd_nvrm_arena[i].size = sz;
++         util_vma_heap_init(&nvkmd_nvrm_arena[i].heap, a, sz);
++      } else {
++         nvkmd_nvrm_guard_bytes += sz; nvkmd_nvrm_guard_n++;
++      }
++      return;
++   }
++   if (sz <= (2ull << 20)) { nvkmd_nvrm_guard_refused += sz; return; }
++   const uint64_t sub = sz > (256ull << 20) ? (256ull << 20) : sz > (16ull << 20) ? (16ull << 20) : (2ull << 20);
++   for (uint64_t o = 0; o < sz; o += sub)
++      nvkmd_nvrm_sparse_reserve_range(pdev, rm, a + o, sz - o < sub ? sz - o : sub);
++}
++
++static void nvkmd_nvrm_sparse_guard_reserve(struct nvkmd_nvrm_pdev *pdev, struct NvRmApi *rm)
++{
++   static int done;
++   if (done) return;
++   done = 1;
++   const uint64_t start = 0x100000000ull, end = 0x1000000000ull, chunk = 4ull << 30;
++   for (uint64_t a = start; a < end; a += chunk)
++      nvkmd_nvrm_sparse_reserve_range(pdev, rm, a, end - a < chunk ? end - a : chunk);
++   uint64_t arena_bytes = 0;
++   for (unsigned i = 0; i < nvkmd_nvrm_arena_n; i++) arena_bytes += nvkmd_nvrm_arena[i].size;
++   fprintf(stderr, "nvrm: sparse arena: 0x%llx..0x%llx: %u arena chunk(s) (%llu MB) for allocations, %llu guard piece(s) (%llu MB), %llu MB already in use; unmapped reads there return 0\n",
++           (unsigned long long)start, (unsigned long long)end, nvkmd_nvrm_arena_n, (unsigned long long)(arena_bytes >> 20),
++           (unsigned long long)nvkmd_nvrm_guard_n, (unsigned long long)(nvkmd_nvrm_guard_bytes >> 20), (unsigned long long)(nvkmd_nvrm_guard_refused >> 20));
++}
++
++static int nvkmd_nvrm_arena_take(uint64_t size, uint64_t align, uint64_t fixed, uint64_t *addr)
++{
++   int got = -1;
++   pthread_mutex_lock(&nvkmd_nvrm_arena_lock);
++   for (unsigned i = 0; i < nvkmd_nvrm_arena_n && got < 0; i++) {
++      if (fixed) {
++         if (fixed >= nvkmd_nvrm_arena[i].base && fixed + size <= nvkmd_nvrm_arena[i].base + nvkmd_nvrm_arena[i].size &&
++             util_vma_heap_alloc_addr(&nvkmd_nvrm_arena[i].heap, fixed, size)) { *addr = fixed; got = (int)i; }
++         continue;
++      }
++      uint64_t a = util_vma_heap_alloc(&nvkmd_nvrm_arena[i].heap, size, align);
++      if (a) { *addr = a; got = (int)i; }
++   }
++   pthread_mutex_unlock(&nvkmd_nvrm_arena_lock);
++   return got;
++}
++
++static void nvkmd_nvrm_arena_give(int i, uint64_t addr, uint64_t size)
++{
++   pthread_mutex_lock(&nvkmd_nvrm_arena_lock);
++   util_vma_heap_free(&nvkmd_nvrm_arena[i].heap, addr, size);
++   pthread_mutex_unlock(&nvkmd_nvrm_arena_lock);
++}
+ 
+ 
+ VkResult
+@@ -47,6 +131,24 @@
+    va->base.pte_kind = pte_kind;
+    va->base.size_B = size_B;
+ 
++	va->arena = -1;
++	if (nvkmd_nvrm_sparse_guard_on()) {
++		nvkmd_nvrm_sparse_guard_reserve(pdev, &rm);
++		if (pte_kind == 0) {
++			uint64_t a = 0;
++			const uint64_t al = MAX2(align_B, size_B >= (2ull << 20) ? (2ull << 20) : (64ull << 10));
++			const uint64_t sz = align64(size_B, 64ull << 10);
++			int i = nvkmd_nvrm_arena_take(sz, al, (flags & NVKMD_VA_ALLOC_FIXED) ? fixed_addr : 0, &a);
++			if (i >= 0) {
++				va->arena = i;
++				va->hMemoryVirt = nvkmd_nvrm_arena[i].h;
++				va->base.addr = a;
++				va->base.size_B = sz;
++				*va_out = &va->base;
++				return VK_SUCCESS;
++			}
++		}
++	}
+ 	NvHandle hMemoryVirt = 0;
+ 	NV_MEMORY_ALLOCATION_PARAMS params = {
+ 		.owner = pdev->hClient,
+@@ -137,10 +239,198 @@
+    }
+    va->hMemoryVirt = hMemoryVirt;
+    va->base.addr = params.offset;
++   nvkmd_nvrm_va_trace_reserve(va->base.addr, va->base.size_B, pte_kind);
+ 
+    *va_out = &va->base;
+ 
+    return VK_SUCCESS;
++}
++
++
++/* Which VA ranges this process mapped and unmapped: an MMU fault (FAULT_PDE, a read of a VA with no page
++ * directory) is explained by whether the address is mapped now, was unmapped moments ago (a resource freed while
++ * a command buffer still read it - Cyberpunk 2077's benchmark, 2026-11-04) or was never mapped (a wild pointer). */
++#include <pthread.h>
++#include <time.h>
++#include <mach/mach.h>
++#include <mach/mach_vm.h>
++struct nvkmd_nvrm_va_span { uint64_t addr, size; uint64_t t_ns; };
++static pthread_mutex_t nvkmd_nvrm_va_trace_lock = PTHREAD_MUTEX_INITIALIZER;
++static struct nvkmd_nvrm_va_span *nvkmd_nvrm_va_live; static unsigned nvkmd_nvrm_va_live_n, nvkmd_nvrm_va_live_cap;
++static struct nvkmd_nvrm_va_span *nvkmd_nvrm_va_gone; static unsigned nvkmd_nvrm_va_gone_next, nvkmd_nvrm_va_gone_cap;   /* every unmap, so an old free is found too */
++static uint64_t nvkmd_nvrm_va_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
++static struct nvkmd_nvrm_va_span *nvkmd_nvrm_va_resv; static unsigned nvkmd_nvrm_va_resv_n, nvkmd_nvrm_va_resv_cap;
++static uint32_t *nvkmd_nvrm_va_resv_kind;
++static void nvkmd_nvrm_va_trace_reserve(uint64_t addr, uint64_t size, uint32_t pte_kind)
++{
++   pthread_mutex_lock(&nvkmd_nvrm_va_trace_lock);
++   if (nvkmd_nvrm_va_resv_n == nvkmd_nvrm_va_resv_cap) {
++      unsigned c = nvkmd_nvrm_va_resv_cap ? nvkmd_nvrm_va_resv_cap * 2 : 1024;
++      struct nvkmd_nvrm_va_span *g = realloc(nvkmd_nvrm_va_resv, c * sizeof *g); uint32_t *k = realloc(nvkmd_nvrm_va_resv_kind, c * sizeof *k);
++      if (g) nvkmd_nvrm_va_resv = g; if (k) nvkmd_nvrm_va_resv_kind = k; if (g && k) nvkmd_nvrm_va_resv_cap = c;
++   }
++   if (nvkmd_nvrm_va_resv_n < nvkmd_nvrm_va_resv_cap) { nvkmd_nvrm_va_resv_kind[nvkmd_nvrm_va_resv_n] = pte_kind; nvkmd_nvrm_va_resv[nvkmd_nvrm_va_resv_n++] = (struct nvkmd_nvrm_va_span){ addr, size, nvkmd_nvrm_va_now() }; }
++   pthread_mutex_unlock(&nvkmd_nvrm_va_trace_lock);
++}
++static void nvkmd_nvrm_va_trace_unreserve(uint64_t addr)
++{
++   pthread_mutex_lock(&nvkmd_nvrm_va_trace_lock);
++   for (unsigned i = 0; i < nvkmd_nvrm_va_resv_n; i++)
++      if (nvkmd_nvrm_va_resv[i].addr == addr) { nvkmd_nvrm_va_resv[i] = nvkmd_nvrm_va_resv[nvkmd_nvrm_va_resv_n - 1]; nvkmd_nvrm_va_resv_kind[i] = nvkmd_nvrm_va_resv_kind[nvkmd_nvrm_va_resv_n - 1]; nvkmd_nvrm_va_resv_n--; break; }
++   pthread_mutex_unlock(&nvkmd_nvrm_va_trace_lock);
++}
++static void nvkmd_nvrm_va_trace_bind(uint64_t addr, uint64_t size)
++{
++   pthread_mutex_lock(&nvkmd_nvrm_va_trace_lock);
++   if (nvkmd_nvrm_va_live_n == nvkmd_nvrm_va_live_cap) {
++      unsigned c = nvkmd_nvrm_va_live_cap ? nvkmd_nvrm_va_live_cap * 2 : 1024;
++      struct nvkmd_nvrm_va_span *g = realloc(nvkmd_nvrm_va_live, c * sizeof *g);
++      if (g) { nvkmd_nvrm_va_live = g; nvkmd_nvrm_va_live_cap = c; }
++   }
++   if (nvkmd_nvrm_va_live_n < nvkmd_nvrm_va_live_cap)
++      nvkmd_nvrm_va_live[nvkmd_nvrm_va_live_n++] = (struct nvkmd_nvrm_va_span){ addr, size, nvkmd_nvrm_va_now() };
++   pthread_mutex_unlock(&nvkmd_nvrm_va_trace_lock);
++}
++static void nvkmd_nvrm_va_trace_unbind(uint64_t addr)
++{
++   pthread_mutex_lock(&nvkmd_nvrm_va_trace_lock);
++   for (unsigned i = 0; i < nvkmd_nvrm_va_live_n; i++) {
++      if (nvkmd_nvrm_va_live[i].addr != addr) continue;
++      struct nvkmd_nvrm_va_span gone = nvkmd_nvrm_va_live[i]; gone.t_ns = nvkmd_nvrm_va_now();
++      if (nvkmd_nvrm_va_gone_next == nvkmd_nvrm_va_gone_cap && nvkmd_nvrm_va_gone_cap < (1u << 22)) {
++         unsigned c = nvkmd_nvrm_va_gone_cap ? nvkmd_nvrm_va_gone_cap * 2 : 4096;
++         struct nvkmd_nvrm_va_span *g = realloc(nvkmd_nvrm_va_gone, c * sizeof *g);
++         if (g) { nvkmd_nvrm_va_gone = g; nvkmd_nvrm_va_gone_cap = c; }
++      }
++      if (nvkmd_nvrm_va_gone_next < nvkmd_nvrm_va_gone_cap) nvkmd_nvrm_va_gone[nvkmd_nvrm_va_gone_next++] = gone;
++      nvkmd_nvrm_va_live[i] = nvkmd_nvrm_va_live[--nvkmd_nvrm_va_live_n];
++      break;
++   }
++   pthread_mutex_unlock(&nvkmd_nvrm_va_trace_lock);
++}
++static uint64_t nvkmd_nvrm_last_fault_addr;
++__attribute__((visibility("default"))) uint64_t nvmtl_nvk_last_fault_addr(void) { return nvkmd_nvrm_last_fault_addr; }
++void nvkmd_nvrm_fault_explain(uint64_t fault_addr, const uint64_t *shader_va, unsigned nshader)
++{
++   nvkmd_nvrm_last_fault_addr = fault_addr;
++   const uint64_t now = nvkmd_nvrm_va_now();
++   {
++      mach_vm_address_t a = (mach_vm_address_t)fault_addr; mach_vm_size_t sz = 0; vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
++      kern_return_t kr = mach_vm_region(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj);
++      if (kr == KERN_SUCCESS && a <= fault_addr && fault_addr < a + sz) {
++         fprintf(stderr, "nvrm: fault VA 0x%llx is a CPU address of this process: region 0x%llx+0x%llx prot %c%c%c\n", (unsigned long long)fault_addr,
++                 (unsigned long long)a, (unsigned long long)sz, (info.protection & VM_PROT_READ) ? 'r' : '-', (info.protection & VM_PROT_WRITE) ? 'w' : '-', (info.protection & VM_PROT_EXECUTE) ? 'x' : '-');
++         unsigned char buf[64]; mach_vm_size_t got = 0;
++         if (mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)fault_addr, sizeof buf, (mach_vm_address_t)(uintptr_t)buf, &got) == KERN_SUCCESS && got == sizeof buf) {
++            fprintf(stderr, "nvrm:   bytes:");
++            for (unsigned i = 0; i < 64; i++) fprintf(stderr, "%s%02x", (i % 8) ? "" : " ", buf[i]);
++            fprintf(stderr, "\n");
++         } else fprintf(stderr, "nvrm:   (not readable: reserved, not committed)\n");
++      } else {
++         fprintf(stderr, "nvrm: fault VA 0x%llx is not a CPU address of this process (mach_vm_region %d, nearest region 0x%llx+0x%llx)\n", (unsigned long long)fault_addr, kr, (unsigned long long)a, (unsigned long long)sz);
++      }
++   }
++   fprintf(stderr, "nvrm: faulted shader program VAs:");
++   for (unsigned i = 0; i < nshader; i++) fprintf(stderr, " [%u]=0x%llx", i, (unsigned long long)shader_va[i]);
++   fprintf(stderr, "\n");
++   pthread_mutex_lock(&nvkmd_nvrm_va_trace_lock);
++   int found = 0;
++   for (unsigned i = 0; i < nvkmd_nvrm_va_live_n; i++) {
++      const struct nvkmd_nvrm_va_span *s = &nvkmd_nvrm_va_live[i];
++      if (fault_addr >= s->addr && fault_addr < s->addr + s->size) {
++         fprintf(stderr, "nvrm: fault VA 0x%llx is INSIDE a live mapping 0x%llx+0x%llx bound %.1f s ago (so a PDE fault there is not a free: a partial bind?)\n",
++                 (unsigned long long)fault_addr, (unsigned long long)s->addr, (unsigned long long)s->size, (now - s->t_ns) / 1e9);
++         found = 1;
++      }
++   }
++   unsigned n = nvkmd_nvrm_va_gone_next;
++   for (unsigned j = 0; j < n; j++) {
++      const struct nvkmd_nvrm_va_span *s = &nvkmd_nvrm_va_gone[nvkmd_nvrm_va_gone_next - 1 - j];
++      if (fault_addr >= s->addr && fault_addr < s->addr + s->size) {
++         fprintf(stderr, "nvrm: fault VA 0x%llx is inside 0x%llx+0x%llx UNMAPPED %.3f s ago (%u unmaps later) - a resource freed while GPU work still read it\n",
++                 (unsigned long long)fault_addr, (unsigned long long)s->addr, (unsigned long long)s->size, (now - s->t_ns) / 1e9, j);
++         found = 1; break;
++      }
++   }
++   for (unsigned i = 0; i < nvkmd_nvrm_va_resv_n; i++) {
++      const struct nvkmd_nvrm_va_span *s = &nvkmd_nvrm_va_resv[i];
++      if (fault_addr >= s->addr && fault_addr < s->addr + s->size) {
++         fprintf(stderr, "nvrm: fault VA 0x%llx is inside a VA RESERVATION 0x%llx+0x%llx (pte_kind 0x%x, reserved %.1f s ago) at +0x%llx: a lazily bound region read beyond what is bound\n",
++                 (unsigned long long)fault_addr, (unsigned long long)s->addr, (unsigned long long)s->size, nvkmd_nvrm_va_resv_kind[i], (now - s->t_ns) / 1e9, (unsigned long long)(fault_addr - s->addr));
++         for (unsigned j = 0; j < nvkmd_nvrm_va_live_n; j++) {
++            const struct nvkmd_nvrm_va_span *b = &nvkmd_nvrm_va_live[j];
++            if (b->addr >= s->addr && b->addr < s->addr + s->size)
++               fprintf(stderr, "nvrm:   bound within it: 0x%llx+0x%llx (+0x%llx)\n", (unsigned long long)b->addr, (unsigned long long)b->size, (unsigned long long)(b->addr - s->addr));
++         }
++         found = 1;
++      }
++   }
++   /* the nearest live mapping below and above, for a pointer that ran past its buffer */
++   uint64_t below = 0, below_sz = 0, above = ~0ull, above_sz = 0;
++   for (unsigned i = 0; i < nvkmd_nvrm_va_live_n; i++) {
++      const struct nvkmd_nvrm_va_span *s = &nvkmd_nvrm_va_live[i];
++      if (s->addr + s->size <= fault_addr && s->addr + s->size > below) { below = s->addr + s->size; below_sz = s->size; }
++      if (s->addr > fault_addr && s->addr < above) { above = s->addr; above_sz = s->size; }
++   }
++   fprintf(stderr, "nvrm: fault VA 0x%llx: %s; %u live mapping(s), %u unmapped so far; nearest live below ends at 0x%llx (size 0x%llx, %lld B before the fault), nearest above starts at 0x%llx (size 0x%llx)\n",
++           (unsigned long long)fault_addr, found ? "see above" : "NEVER mapped by this process (nor unmapped lately): a wild pointer",
++           nvkmd_nvrm_va_live_n, nvkmd_nvrm_va_gone_next, (unsigned long long)below, (unsigned long long)below_sz, (long long)(fault_addr - below),
++           (unsigned long long)above, (unsigned long long)above_sz);
++   pthread_mutex_unlock(&nvkmd_nvrm_va_trace_lock);
++}
++
++#define NVKMD_NVRM_SINK_SIZE (64ull << 20)
++static struct nvkmd_mem *nvkmd_nvrm_sink_mem;
++static uint64_t nvkmd_nvrm_sink_bytes, nvkmd_nvrm_sink_count;
++static int nvkmd_nvrm_va_sink_on(void)
++{
++   static int v = -1;
++   if (v < 0) { const char *e = getenv("NVK_VA_SINK"); v = e && *e && *e != '0'; }
++   return v;
++}
++static NvHandle nvkmd_nvrm_sink_phys(struct nvkmd_nvrm_dev *dev, struct vk_object_base *log_obj)
++{
++   if (nvkmd_nvrm_sink_mem == NULL) {
++      struct nvkmd_mem *m = NULL;
++      if (nvkmd_dev_alloc_mem(&dev->base, log_obj, NVKMD_NVRM_SINK_SIZE, 0x10000, NVKMD_MEM_GART, &m) != VK_SUCCESS || m == NULL) {
++         fprintf(stderr, "nvrm: va sink: no sink memory\n");
++         return 0;
++      }
++      nvkmd_nvrm_sink_mem = m;
++   }
++   return nvkmd_nvrm_mem(nvkmd_nvrm_sink_mem)->hMemoryPhys;
++}
++static void nvkmd_nvrm_va_sink_map(struct nvkmd_nvrm_dev *dev, struct nvkmd_nvrm_pdev *pdev, struct NvRmApi *rm,
++                                   struct nvkmd_nvrm_va *va, uint64_t off, uint64_t range, struct vk_object_base *log_obj)
++{
++   if (va->hSink || range == 0) return;
++   NvHandle sink = nvkmd_nvrm_sink_phys(dev, log_obj);
++   if (!sink) return;
++   NvU32 flags = DRF_DEF(OS46, _FLAGS, _PAGE_KIND, _VIRTUAL) | DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE);
++   uint64_t done = 0;
++   for (uint64_t o = 0; o < range; o += NVKMD_NVRM_SINK_SIZE) {
++      uint64_t piece = range - o < NVKMD_NVRM_SINK_SIZE ? range - o : NVKMD_NVRM_SINK_SIZE;
++      NvU64 dmaOffset = off + o;
++      NV_STATUS r = nvRmApiMapMemoryDma(rm, pdev->hDevice, va->hMemoryVirt, sink, 0, piece, flags, &dmaOffset);
++      if (r != NV_OK) {
++         static int said;
++         if (said++ < 8) fprintf(stderr, "nvrm: va sink: map of %llu B at VA 0x%llx -> NV_STATUS %#x\n", (unsigned long long)piece, (unsigned long long)(va->base.addr + off + o), r);
++         break;
++      }
++      done += piece;
++   }
++   va->hSink = sink; va->sinkOff = off; va->sinkRange = done;
++   nvkmd_nvrm_sink_bytes += done; nvkmd_nvrm_sink_count++;
++   if (nvkmd_nvrm_sink_count == 1 || (nvkmd_nvrm_sink_count & 0x3ff) == 0)
++      fprintf(stderr, "nvrm: va sink: %llu freed range(s), %llu MB of VA kept mapped to the sink\n", (unsigned long long)nvkmd_nvrm_sink_count, (unsigned long long)(nvkmd_nvrm_sink_bytes >> 20));
++}
++static void nvkmd_nvrm_va_sink_unmap(struct nvkmd_nvrm_pdev *pdev, struct NvRmApi *rm, struct nvkmd_nvrm_va *va)
++{
++   if (!va->hSink) return;
++   for (uint64_t o = 0; o < va->sinkRange; o += NVKMD_NVRM_SINK_SIZE)
++      nvRmApiUnmapMemoryDma(rm, pdev->hDevice, va->hMemoryVirt, va->hSink, 0, va->base.addr + va->sinkOff + o);
++   nvkmd_nvrm_sink_bytes -= va->sinkRange; nvkmd_nvrm_sink_count--;
++   va->hSink = 0; va->sinkRange = 0; va->sinkOff = 0;
+ }
+ 
+ static void
+@@ -153,6 +443,27 @@
+    struct NvRmApi rm;
+    nvkmd_nvrm_dev_api_ctl(pdev, &rm);
+ 
++   if (va->arena >= 0) {
++      if (va->hMemoryPhys) {
++         nvRmApiUnmapMemoryDma(&rm, pdev->hDevice, va->hMemoryVirt, va->hMemoryPhys, 0, va->base.addr);
++         va->hMemoryPhys = 0;
++         nvkmd_nvrm_va_trace_unbind(va->base.addr);
++      }
++      nvkmd_nvrm_arena_give(va->arena, va->base.addr, va->base.size_B);
++      FREE(va);
++      return;
++   }
++   if (nvkmd_nvrm_va_sink_on()) {
++      if (va->hMemoryPhys) {
++         nvRmApiUnmapMemoryDma(&rm, pdev->hDevice, va->hMemoryVirt, va->hMemoryPhys, 0, va->base.addr);
++         va->hMemoryPhys = 0;
++         nvkmd_nvrm_va_trace_unbind(va->base.addr);
++      }
++      if (!va->hSink) nvkmd_nvrm_va_sink_map(dev, pdev, &rm, va, 0, va->base.size_B, NULL);
++      return;
++   }
++   if (va->hMemoryPhys) nvkmd_nvrm_va_trace_unbind(va->base.addr);
++   nvkmd_nvrm_va_trace_unreserve(va->base.addr);
+    nvRmApiFree(&rm, va->hMemoryVirt);
+ 
+    FREE(va);
+@@ -181,8 +492,15 @@
+    } else {
+       gpuMapFlags |= DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _DISABLE);
+    }
++   if (va->hSink) nvkmd_nvrm_va_sink_unmap(pdev, &rm, va);
+    NvU64 dmaOffset = va_offset_B;
++   if (va->arena >= 0)
++      dmaOffset = va->base.addr - nvkmd_nvrm_arena[va->arena].base + va_offset_B;
+    NV_STATUS nvRes = nvRmApiMapMemoryDma(&rm, pdev->hDevice, va->hMemoryVirt, mem->hMemoryPhys, mem_offset_B, range_B, gpuMapFlags, &dmaOffset);
++   if (nvRes == NV_OK && va->arena >= 0 && dmaOffset != va->base.addr + va_offset_B) {
++      static int said;
++      if (said++ < 4) fprintf(stderr, "nvrm: sparse arena: map at 0x%llx landed at 0x%llx\n", (unsigned long long)(va->base.addr + va_offset_B), (unsigned long long)dmaOffset);
++   }
+    if (nvRes != NV_OK) {
+       fprintf(stderr, "[!] nvRes: %#x\n", nvRes);
+       return vk_errorf(log_obj, VK_ERROR_UNKNOWN, "nvRmApiMapMemoryDma(%llu B at +%llu) -> NV_STATUS %#x",
+@@ -190,6 +508,7 @@
+    }
+ 
+    va->hMemoryPhys = mem->hMemoryPhys;
++   nvkmd_nvrm_va_trace_bind(va->base.addr + va_offset_B, range_B);
+ 
+    return VK_SUCCESS;
+ }
+@@ -213,6 +532,8 @@
+                        (unsigned long long)(va->base.addr + va_offset_B), nvRes);
+ 
+    va->hMemoryPhys = 0;
++   nvkmd_nvrm_va_trace_unbind(va->base.addr + va_offset_B);
++   if (nvkmd_nvrm_va_sink_on() && va->arena < 0) nvkmd_nvrm_va_sink_map(dev, pdev, &rm, va, va_offset_B, range_B, log_obj);
+ 
+    return VK_SUCCESS;
+ }
+--- a/src/vulkan/wsi/wsi_common_metal_layer.m
++++ b/src/vulkan/wsi/wsi_common_metal_layer.m
+@@ -353,6 +353,8 @@
+       [commandEncoder endEncoding];
+       [commandBuffer presentDrawable:drawable];
+       [commandBuffer commit];
++      /* The swapchain may recycle its CPU staging buffer after we return. */
++      [commandBuffer waitUntilCompleted];
+ 
+       *drawable_ptr = nil;
+    }

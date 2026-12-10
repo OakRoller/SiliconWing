@@ -80,7 +80,8 @@ been tested on one machine. Read the whole page before installing.
 | Tested on | MacBook Pro M1 Pro, macOS 27.0.1, a Thunderbolt 3 enclosure (Intel JHL7540 controller), GeForce RTX 3070 (GA104) |
 | Should work | Ampere (RTX 30) cards; other Turing-and-newer cards are untested on Apple Silicon |
 | Games | Native Apple Silicon Metal games that use the system default GPU and are not hardened-runtime signed |
-| Not yet | Rosetta (Intel) games and CrossOver are expected to work but are untested; hardened-runtime apps cannot be redirected |
+| CrossOver | Steel Nomad runs on the RTX 3070 through x64 D3D12 in a Steam bottle. See the [source build and measurements](docs/CROSSOVER-D3D12.md). |
+| Not yet | Hardened-runtime apps that restrict plug-in loading cannot be redirected. |
 
 ## Before you start
 
@@ -234,7 +235,7 @@ NVMTL_SHMIRROR=0 launch/usenv.sh "/Applications/Some Game.app"
   once per boot.
 - **A game that crashes the GPU** (rare) loses the card for that game; other apps keep working. Restart the game; if the
   card stays unavailable, restart the Mac.
-- **Rosetta and CrossOver** games are untested; the shared-memory acceleration is off for them by default.
+- **Rosetta and CrossOver** default to shmirror off. The x86_64 Metal probe exercised opt-in mirroring. The CrossOver D3D12 test used discrete GPU memory placement.
 - **Hardened-runtime apps** (many Mac App Store games) cannot be redirected to the card by `usenv`.
 - Performance is limited by the enclosure's PCIe 3.0 x4 link over Thunderbolt: every trip to system memory costs
   microseconds, which is why the shared-memory acceleration matters.

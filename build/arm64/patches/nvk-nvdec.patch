@@ -1,0 +1,306 @@
+diff --git a/src/nouveau/vulkan/nvk_buffer.c b/src/nouveau/vulkan/nvk_buffer.c
+--- a/src/nouveau/vulkan/nvk_buffer.c
++++ b/src/nouveau/vulkan/nvk_buffer.c
+@@ -42,6 +42,9 @@
+       alignment = MAX2(alignment, pdev->nvkmd->bind_align_B);
+    if (create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
+       alignment = MAX2(alignment, 64ull * 1024ull);
++
++   if (usage_flags & VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR)
++      alignment = MAX2(alignment, 256);
+ 
+    return alignment;
+ }
+@@ -186,15 +189,28 @@
+    VK_FROM_HANDLE(nvk_device, dev, device);
+    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+ 
++   const VkBufferUsageFlags2 usage = vk_buffer_usage_flags(pInfo->pCreateInfo);
++   uint32_t types = BITFIELD_MASK(pdev->mem_type_count);
++#ifdef __APPLE__
++   if (usage & VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR) {
++      /* AVCC/OBU payloads are byte-aligned. macOS BAR1 mappings cannot
++       * service the unaligned stores of clients filling a bitstream. */
++      const VkMemoryPropertyFlags bar_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
++                                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
++      for (unsigned i = 0; i < pdev->mem_type_count; i++)
++         if ((pdev->mem_types[i].propertyFlags & bar_flags) == bar_flags)
++            types &= ~BITFIELD_BIT(i);
++   }
++#endif
+    const uint32_t alignment =
+-      nvk_get_buffer_alignment(nvk_device_physical(dev),
+-                               pInfo->pCreateInfo->usage,
++      nvk_get_buffer_alignment(pdev,
++                               usage,
+                                pInfo->pCreateInfo->flags);
+ 
+    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements) {
+       .size = align64(pInfo->pCreateInfo->size, alignment),
+       .alignment = alignment,
+-      .memoryTypeBits = BITFIELD_MASK(pdev->mem_type_count),
++      .memoryTypeBits = types,
+    };
+ 
+    vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
+diff --git a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
+--- a/src/nouveau/vulkan/nvk_queue.c
++++ b/src/nouveau/vulkan/nvk_queue.c
+@@ -362,7 +362,7 @@
+    }
+ 
+    if (queue->engines & NVKMD_ENGINE_VDEC) {
+-      result = nvk_push_video_decode_state_init(queue, p);
++      result = nvk_push_video_decode_state_init(pdev->info.cls_vdec, p);
+       if (result != VK_SUCCESS)
+          return result;
+    }
+diff --git a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
+@@ -170,6 +170,7 @@
+    struct nvkmd_mem *zcull;
+    bool ceOnly;
+    struct {
++	   NvHandle hVdec;
+ 	   NvHandle hCopy;
+ 	   NvHandle hEng2d;
+ 	   NvHandle hEng3d;
+diff --git a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
+@@ -680,9 +680,12 @@
+ 
+ 
+    ctx->ceOnly = allowCe && engines == NVKMD_ENGINE_COPY && nvrm610_on("CECHAN");
+-   NvU32 engineType = ctx->ceOnly ? NV2080_ENGINE_TYPE_COPY4 : NV2080_ENGINE_TYPE_GRAPHICS;
++   const bool vdec = engines == NVKMD_ENGINE_VDEC;
++   bool graphics = !ctx->ceOnly && !vdec;
++   NvU32 engineType = vdec ? NV2080_ENGINE_TYPE_NVDEC0 :
++                      ctx->ceOnly ? NV2080_ENGINE_TYPE_COPY4 : NV2080_ENGINE_TYPE_GRAPHICS;
+    NvHandle chanParent = pdev->hDevice;
+-   if (!ctx->ceOnly && nvrm610_on("TSG")) {
++   if (graphics && nvrm610_on("TSG")) {
+       NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS tp = { .hVASpace = pdev->hVaSpace, .engineType = engineType };
+       NV_STATUS ts = nvRmApiAlloc(&rm, pdev->hDevice, &ctx->hTsg, KEPLER_CHANNEL_GROUP_A, &tp);
+       if (ts == NV_OK) {
+@@ -720,7 +723,7 @@
+       }
+       if (chs != NV_OK && ctx->ceOnly) {
+          fprintf(stderr, "nvrm: COPY4 channel refused rc 0x%x - graphics channel for the upload queue\n", (unsigned)chs);
+-         ctx->ceOnly = false; engineType = NV2080_ENGINE_TYPE_GRAPHICS; createChannelParams.engineType = engineType; ctx->hChannel = 0;
++         ctx->ceOnly = false; graphics = true; engineType = NV2080_ENGINE_TYPE_GRAPHICS; createChannelParams.engineType = engineType; ctx->hChannel = 0;
+          chs = nvRmApiAlloc(&rm, chanParent, &ctx->hChannel, pdev->channelClass, &createChannelParams);
+       }
+       NV_CHECK(chs);
+@@ -754,41 +757,47 @@
+ 		sizeof(tokenParams)
+ 	));
+ 
+-   /* GTX 1650 (TU117), 10-07: the copy object on a GRAPHICS channel failed here (VK_ERROR_UNKNOWN) and no queue came up.
+-    * Ampere+ RM pairs a CE object on a GR channel with the GR engine's partner CE itself (channel_descendant.c, "GRCE
+-    * case"); Turing takes the legacy path, where the CE engine comes from NVB0B5_ALLOCATION_PARAMETERS
+-    * (kceGetEngineDescFromAllocParams) and NULL params leave RM no engine. Name the partner CE the way RM does on
+-    * Ampere (NV2080_CTRL_CMD_GPU_GET_ENGINE_PARTNERLIST). Ampere and later ignore these params. */
+-   /* 10-07: passing the partner CE first changed the copy path on the RTX 5060 (screen 2, which WindowServer fills by
+-    * copies, went black then flickered). The pre-10-07 call stays FIRST, so every card that works keeps it unchanged;
+-    * the partner CE is only the retry, for Turing, where the plain call is refused. */
+-   NV_STATUS cs = nvRmApiAlloc(&rm, ctx->hChannel, &ctx->subchannels.hCopy, pdev->base.dev_info.cls_copy, NULL);
+-   if (cs != NV_OK && !ctx->ceOnly) {
+-      NV2080_CTRL_GPU_GET_ENGINE_PARTNERLIST_PARAMS pl = { .engineType = NV2080_ENGINE_TYPE_GRAPHICS,
+-                                                           .partnershipClassId = pdev->base.dev_info.cls_copy, .runqueue = 0 };
+-      const NV_STATUS first = cs;
+-      NV_STATUS ps = nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_GPU_GET_ENGINE_PARTNERLIST, &pl, sizeof(pl));
+-      const NvU32 ceEngine = (ps == NV_OK && pl.numPartners >= 1) ? pl.partnerList[0] : 0;
+-      if (ceEngine) {
+-         NVB0B5_ALLOCATION_PARAMETERS ceParams = { .version = NVB0B5_ALLOCATION_PARAMETERS_VERSION_1, .engineType = ceEngine };
+-         cs = nvRmApiAlloc(&rm, ctx->hChannel, &ctx->subchannels.hCopy, pdev->base.dev_info.cls_copy, &ceParams);
+-      }
+-      /* The one piece of field evidence for why a non-Turing copy queue did or did not come up on the graphics
+-       * channel. vk_logw reaches the plugin's debug messenger, which writes it to nvmtl.log as an "nvk-reason:"
+-       * line that Send logs collects; the old stderr line reached neither nvmtl.log nor the kernel log. */
+-      vk_logw(VK_LOG_OBJS(log_obj),
+-              "nvrm copy-engine retry: class 0x%x refused on the graphics channel rc 0x%x; partner lookup rc 0x%x, %u partner(s), engine 0x%x; retry rc 0x%x",
+-              (unsigned)pdev->base.dev_info.cls_copy, (unsigned)first, (unsigned)ps, (unsigned)pl.numPartners, (unsigned)ceEngine, (unsigned)cs);
+-   }
+-   NV_CHECK(cs);
+-   if (!ctx->ceOnly) {
+-   NV_CHECK(nvRmApiAlloc(&rm, ctx->hChannel, &ctx->subchannels.hEng2d, pdev->base.dev_info.cls_eng2d, NULL));
+-   NV_CHECK(nvRmApiAlloc(&rm, ctx->hChannel, &ctx->subchannels.hEng3d, pdev->base.dev_info.cls_eng3d, NULL));
+-   NV_CHECK(nvRmApiAlloc(&rm, ctx->hChannel, &ctx->subchannels.hM2mf, pdev->base.dev_info.cls_m2mf, NULL));
+-   NV_CHECK(nvRmApiAlloc(&rm, ctx->hChannel, &ctx->subchannels.hCompute, pdev->base.dev_info.cls_compute, NULL));
+-   }
+-
+-   if (!ctx->ceOnly && !nvrm610_on("PREEMPT")) {
++   if (vdec) {
++      NV_NVDEC_ALLOCATION_PARAMETERS vp = { .size = sizeof(vp), .engineInstance = 0 };
++      NV_CHECK(nvRmApiAlloc(&rm, ctx->hChannel, &ctx->subchannels.hVdec,
++                            pdev->base.dev_info.cls_vdec, &vp));
++   } else {
++      /* GTX 1650 (TU117), 10-07: the copy object on a GRAPHICS channel failed here (VK_ERROR_UNKNOWN) and no queue came up.
++       * Ampere+ RM pairs a CE object on a GR channel with the GR engine's partner CE itself (channel_descendant.c, "GRCE
++       * case"); Turing takes the legacy path, where the CE engine comes from NVB0B5_ALLOCATION_PARAMETERS
++       * (kceGetEngineDescFromAllocParams) and NULL params leave RM no engine. Name the partner CE the way RM does on
++       * Ampere (NV2080_CTRL_CMD_GPU_GET_ENGINE_PARTNERLIST). Ampere and later ignore these params. */
++      /* 10-07: passing the partner CE first changed the copy path on the RTX 5060 (screen 2, which WindowServer fills by
++       * copies, went black then flickered). The pre-10-07 call stays FIRST, so every card that works keeps it unchanged;
++       * the partner CE is only the retry, for Turing, where the plain call is refused. */
++      NV_STATUS cs = nvRmApiAlloc(&rm, ctx->hChannel, &ctx->subchannels.hCopy, pdev->base.dev_info.cls_copy, NULL);
++      if (cs != NV_OK && !ctx->ceOnly) {
++         NV2080_CTRL_GPU_GET_ENGINE_PARTNERLIST_PARAMS pl = { .engineType = NV2080_ENGINE_TYPE_GRAPHICS,
++                                                              .partnershipClassId = pdev->base.dev_info.cls_copy, .runqueue = 0 };
++         const NV_STATUS first = cs;
++         NV_STATUS ps = nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_GPU_GET_ENGINE_PARTNERLIST, &pl, sizeof(pl));
++         const NvU32 ceEngine = (ps == NV_OK && pl.numPartners >= 1) ? pl.partnerList[0] : 0;
++         if (ceEngine) {
++            NVB0B5_ALLOCATION_PARAMETERS ceParams = { .version = NVB0B5_ALLOCATION_PARAMETERS_VERSION_1, .engineType = ceEngine };
++            cs = nvRmApiAlloc(&rm, ctx->hChannel, &ctx->subchannels.hCopy, pdev->base.dev_info.cls_copy, &ceParams);
++         }
++         /* The one piece of field evidence for why a non-Turing copy queue did or did not come up on the graphics
++          * channel. vk_logw reaches the plugin's debug messenger, which writes it to nvmtl.log as an "nvk-reason:"
++          * line that Send logs collects; the old stderr line reached neither nvmtl.log nor the kernel log. */
++         vk_logw(VK_LOG_OBJS(log_obj),
++                 "nvrm copy-engine retry: class 0x%x refused on the graphics channel rc 0x%x; partner lookup rc 0x%x, %u partner(s), engine 0x%x; retry rc 0x%x",
++                 (unsigned)pdev->base.dev_info.cls_copy, (unsigned)first, (unsigned)ps, (unsigned)pl.numPartners, (unsigned)ceEngine, (unsigned)cs);
++      }
++      NV_CHECK(cs);
++      if (!ctx->ceOnly) {
++      NV_CHECK(nvRmApiAlloc(&rm, ctx->hChannel, &ctx->subchannels.hEng2d, pdev->base.dev_info.cls_eng2d, NULL));
++      NV_CHECK(nvRmApiAlloc(&rm, ctx->hChannel, &ctx->subchannels.hEng3d, pdev->base.dev_info.cls_eng3d, NULL));
++      NV_CHECK(nvRmApiAlloc(&rm, ctx->hChannel, &ctx->subchannels.hM2mf, pdev->base.dev_info.cls_m2mf, NULL));
++      NV_CHECK(nvRmApiAlloc(&rm, ctx->hChannel, &ctx->subchannels.hCompute, pdev->base.dev_info.cls_compute, NULL));
++      }
++   }
++
++   if (graphics && !nvrm610_on("PREEMPT")) {
+       NV2080_CTRL_GR_GET_CTXSW_MODES_PARAMS before = { .hChannel = ctx->hChannel };
+       NV_STATUS g0 = nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_GR_GET_CTXSW_MODES, &before, sizeof(before));
+       static const struct { NvU32 engineId, slot; const char *name; } pbuf[] = {
+@@ -837,7 +846,7 @@
+       }
+    }
+ 
+-   if (!ctx->ceOnly && nvrm610_on("PREEMPT")) {
++   if (graphics && nvrm610_on("PREEMPT")) {
+ 
+       NV2080_CTRL_GR_SET_CTXSW_PREEMPTION_MODE_PARAMS pm = {
+          .flags = NV2080_CTRL_GR_SET_CTXSW_PREEMPTION_MODE_FLAGS_CILP_SET,
+@@ -852,13 +861,13 @@
+          fprintf(stderr, "nvrm: preemption CILP_SET cta/wfi on %s rc 0x%x -> cilp %u gfxp %u (rc 0x%x)\n",
+                  ctx->hTsg ? "TSG" : "channel", (unsigned)ps, (unsigned)after.cilpPreemptMode, (unsigned)after.gfxpPreemptMode, (unsigned)gs);
+    }
+-   if (!ctx->ceOnly && nvrm610_on("LGPROMO")) {
++   if (graphics && nvrm610_on("LGPROMO")) {
+       NV0090_CTRL_SET_LG_SECTOR_PROMOTION_PARAMS lp = { .promoType = NV0090_CTRL_SET_LG_SECTOR_PROMOTION_64B };
+       NV_STATUS ls = nvRmApiControl(&rm, ctx->hChannel, NV0090_CTRL_CMD_SET_LG_SECTOR_PROMOTION, &lp, sizeof lp);
+       if ((ls != NV_OK && nvkmd_nvrm_diag_on()) || nvmtl_cfg_getenv("NVK_PREEMPT_LOG"))
+          fprintf(stderr, "nvrm: SET_LG_SECTOR_PROMOTION 64B rc 0x%x\n", (unsigned)ls);
+    }
+-   if (!ctx->ceOnly && nvrm610_on("ZCULL")) {
++   if (graphics && nvrm610_on("ZCULL")) {
+ 
+       NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_PARAMS zp = { .engineId = NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID_GRAPHICS_ZCULL };
+       NV_STATUS zs = nvRmApiControl(&rm, pdev->hDevice, NV0080_CTRL_CMD_FIFO_GET_ENGINE_CONTEXT_PROPERTIES, &zp, sizeof zp);
+@@ -878,14 +887,15 @@
+    }
+    if (nvmtl_cfg_getenv("NVK_PREEMPT_LOG"))
+       fprintf(stderr, "nvrm: channel 0x%x %s: tsg 0x%x ctxshare 0x%x engineType %u\n", (unsigned)ctx->hChannel,
+-              ctx->ceOnly ? "COPY-ENGINE" : "graphics", (unsigned)ctx->hTsg, (unsigned)ctx->hCtxShare, (unsigned)engineType);
++              vdec ? "NVDEC" : ctx->ceOnly ? "COPY-ENGINE" : "graphics", (unsigned)ctx->hTsg, (unsigned)ctx->hCtxShare, (unsigned)engineType);
+ 
+ 
+ 
+ 
+ 
+    nv_push_init(&ctx->push, ctx->cmdBuf->map, 0x10000 / 4, BITFIELD_BIT(SUBC_NV9097));
+-   nvrm_gsub_register(ctx);
++   if (!vdec)
++      nvrm_gsub_register(ctx);
+ 
+    *ctx_out = &ctx->base;
+    return VK_SUCCESS;
+@@ -1056,6 +1066,8 @@
+    nvRmApiFree(&rm, ctx->hEvent);
+    if (ctx->osEvent >= 0)
+       NVRM_CLOSE(ctx->osEvent);
++   if (ctx->subchannels.hVdec)
++      nvRmApiFree(&rm, ctx->subchannels.hVdec);
+    nvRmApiFree(&rm, ctx->subchannels.hCopy);
+    nvRmApiFree(&rm, ctx->subchannels.hEng2d);
+    nvRmApiFree(&rm, ctx->subchannels.hEng3d);
+diff --git a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
+@@ -84,6 +84,7 @@
+ #include "class/clcec0.h"
+ 
+ #include "class/clc361.h"
++#include "class/clc7b0.h"
+ #include "class/clc461.h"
+ #include "class/clc661.h"
+ 
+@@ -565,6 +566,10 @@
+ 
+    strcpy(pdev->base.dev_info.device_name, getNameParams.gpuNameString.ascii);
+    strcpy(pdev->base.dev_info.chipset_name, getShortNameParams.gpuShortNameString);
++   if (nvkmd_nvrm_pdev_is_class_supported(pdev, NVC7B0_VIDEO_DECODER)) {
++      pdev->base.dev_info.cls_vdec = NVC7B0_VIDEO_DECODER;
++      pdev->base.dev_info.has_video = true;
++   }
+ 
+ 
+    pdev->base.kmd_info = (struct nvkmd_info) {
+diff --git a/src/nouveau/vulkan/rust/video/decode/h264.rs b/src/nouveau/vulkan/rust/video/decode/h264.rs
+--- a/src/nouveau/vulkan/rust/video/decode/h264.rs
++++ b/src/nouveau/vulkan/rust/video/decode/h264.rs
+@@ -650,6 +650,9 @@
+         // only has sliceCount entries (the slice starts), so reading index
+         // [sliceCount] is out of bounds.
+         let mut slice_offsets = [0; 256];
++        if h264_pic_info.sliceCount as usize >= slice_offsets.len() {
++            return Err(ffi::VK_ERROR_FORMAT_NOT_SUPPORTED);
++        }
+         for i in 0..h264_pic_info.sliceCount as usize {
+             slice_offsets[i] = unsafe { *h264_pic_info.pSliceOffsets.add(i) };
+         }
+@@ -719,7 +722,7 @@
+             gptimer_on: 1,
+             err_conceal_on: 1,
+             mbtimer_on: 1,
+-            error_frm_idx: self.frame_num % u32::from(sps.max_num_ref_frames),
++            error_frm_idx: self.frame_num % u32::from(sps.max_num_ref_frames.max(1)),
+             ret_error: 0,
+             ec_intra_frame_using_pslc: 0,
+             all_intra_frame: 0,
+diff --git a/src/nouveau/vulkan/rust/video/decode/mod.rs b/src/nouveau/vulkan/rust/video/decode/mod.rs
+--- a/src/nouveau/vulkan/rust/video/decode/mod.rs
++++ b/src/nouveau/vulkan/rust/video/decode/mod.rs
+@@ -4,7 +4,6 @@
+ use crate::ffi;
+ use nv_push_rs;
+ use nvidia_headers::classes::cl906f::mthd as cl906f;
+-use nvidia_headers::classes::clc5b0::NVC5B0_VIDEO_DECODER;
+ use nvidia_headers::Mthd;
+ 
+ mod h264;
+@@ -70,17 +69,17 @@
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nvk_push_video_decode_state_init(
+-    _queue: &mut ffi::nvk_queue,
++    class: u16,
+     p: *mut ffi::nv_push,
+ ) -> ffi::VkResult {
+     let mut push = nv_push_rs::Push::new();
+ 
+     let set_object = cl906f::SetObject {
+-        nvclass: NVC5B0_VIDEO_DECODER.into(),
++        nvclass: class.into(),
+         engine: cl906f::SetObjectEngine::Sw,
+     };
+     push.push_mthd_bits(
+-        nv_push_rs::class_to_subc(NVC5B0_VIDEO_DECODER),
++        nv_push_rs::class_to_subc(class),
+         cl906f::SetObject::ADDR,
+         set_object.to_bits(),
+     );

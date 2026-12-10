@@ -2,6 +2,7 @@
 # build_nvk.sh: libvulkan_nouveau.dylib (NVK: Mesa's Vulkan driver with the NAK compiler) for the host architecture
 # (arm64 on Apple Silicon), from a Mesa tree at nvk/MESA_BASE with nvk/nvk-macos.patch applied. Mirrors build263.sh
 # minus its machine-specific paths. MESA points at the tree; the build goes to MESA/build-<arch>.
+# Apply patches/nvk-nvdec.patch after patches/nvk-arm64.patch for the GA10x video queue.
 #   needs: meson, ninja, python3 (mako, pyyaml), rustc/cargo, bindgen, cbindgen, glslangValidator
 set -uo pipefail
 . "$(dirname "$0")/env.sh"
@@ -22,7 +23,7 @@ for h in cla0c0 cla197 cla1c0 cla26f; do
   [ -f "$f" ] || cp "$MESA/src/nouveau/headers/nvidia/classes/$h.h" "$f" || { echo "STOP: no $h.h in Mesa or the NVIDIA tree"; exit 2; }
 done
 if [ ! -f "$B/build.ninja" ]; then
-  meson setup "$B" "$MESA" -Dbuildtype="$BUILDTYPE" -Db_ndebug=true -Dvulkan-drivers=nouveau -Dgallium-drivers= -Dplatforms= \
+  meson setup "$B" "$MESA" -Dbuildtype="$BUILDTYPE" -Db_ndebug=true -Dvulkan-drivers=nouveau -Dgallium-drivers= -Dplatforms= -Dvideo-codecs=all_free,h264dec \
     -Degl=disabled -Dglx=disabled -Dglvnd=disabled -Dllvm=disabled -Dmesa-clc=system -Dshared-glapi=disabled \
     -Dvulkan-layers= -Dtools= -Dbuild-tests=false -Dexpat=disabled -Dzstd=disabled -Dlibunwind=disabled \
     -Dlmsensors=disabled -Dvalgrind=disabled -Dxlib-lease=disabled -Dgallium-rusticl=false -Dspirv-tools=disabled \

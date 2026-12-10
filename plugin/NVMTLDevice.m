@@ -323,6 +323,7 @@ static bool nvmtl_decode_is_delegated(const char *me)
     CFStringRef ident = main ? CFBundleGetIdentifier(main) : NULL;
     return ident && CFStringHasPrefix(ident, CFSTR("com.apple."));
 }
+static bool nvmtl_loadable_root_only(const char *path);
 static void nvmtl_nvdec_register(void)
 {
     static dispatch_once_t once;
@@ -341,7 +342,20 @@ static void nvmtl_nvdec_register(void)
         if (!dladdr((const void *)nvmtl_nvdec_register, &di) || !di.dli_fname) { nvlog("nvdec: dladdr failed - not registering"); return; }
         char dir[1024], path[1200];
         strlcpy(dir, di.dli_fname, sizeof dir);
-        snprintf(path, sizeof path, "%s/%s", dirname(dir), nvmtl_video_is_blackwell() ? "libnvdec_h264.dylib" : "libnvdec_h264_t2d.dylib");
+        const char *directory = dirname(dir);
+#if defined(__arm64__) && defined(NVMTL_APPLE_SILICON)
+        snprintf(path, sizeof path, "%s/libnvdec_ga104.dylib", directory);
+        if (nvmtl_loadable_root_only(path)) {
+            void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+            int32_t (*registerGA104)(void) = handle ? dlsym(handle, "NVMTLRegisterGA104Decoders") : NULL;
+            if (registerGA104 && registerGA104() == 0) {
+                nvlog("nvdec: registered GA104 H.264 and AV1 in %s", me);
+                return;
+            }
+            // A partially registered VT factory must remain loaded for this process.
+        }
+#endif
+        snprintf(path, sizeof path, "%s/%s", directory, nvmtl_video_is_blackwell() ? "libnvdec_h264.dylib" : "libnvdec_h264_t2d.dylib");
         void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
         if (!h) { nvlog("nvdec: dlopen %s FAILED: %s", path, dlerror()); return; }
         void *fac = dlsym(h, "NVDecH264_CreateInstance");

@@ -1,0 +1,271 @@
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index b478321..2194798 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -1477,6 +1477,8 @@ static void d3d12_shared_fence_dec_ref(struct d3d12_shared_fence *fence)
+         pthread_cond_destroy(&fence->cond_var);
+ 
+         vk_procs = &fence->device->vk_procs;
++        if (fence->mapped) UnmapViewOfFile(fence->mapped);
++        if (fence->section) CloseHandle(fence->section);
+         VK_CALL(vkDestroySemaphore(fence->device->vk_device, fence->timeline_semaphore, NULL));
+ 
+         d3d_destruction_notifier_free(&fence->destruction_notifier);
+@@ -1549,6 +1551,23 @@ static HRESULT STDMETHODCALLTYPE d3d12_shared_fence_GetDevice(d3d12_fence_iface
+     return d3d12_device_query_interface(fence->device, iid, device);
+ }
+ 
++static VkResult wine_shared_counter(struct d3d12_shared_fence *fence, uint64_t *value)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &fence->device->vk_procs;
++    if (fence->mapped)
++    {
++        *value = InterlockedCompareExchange64(&fence->mapped->value, 0, 0);
++        return VK_SUCCESS;
++    }
++    return VK_CALL(vkGetSemaphoreCounterValue(fence->device->vk_device, fence->timeline_semaphore, value));
++}
++
++static void wine_section_wait(struct d3d12_shared_fence *fence, uint64_t target)
++{
++    while ((uint64_t)InterlockedCompareExchange64(&fence->mapped->value, 0, 0) < target)
++        Sleep(1);
++}
++
+ static UINT64 STDMETHODCALLTYPE d3d12_shared_fence_GetCompletedValue(d3d12_fence_iface *iface)
+ {
+     struct d3d12_shared_fence *fence = shared_impl_from_ID3D12Fence1(iface);
+@@ -1558,7 +1577,7 @@ static UINT64 STDMETHODCALLTYPE d3d12_shared_fence_GetCompletedValue(d3d12_fence
+ 
+     TRACE("iface %p\n", iface);
+ 
+-    vr = VK_CALL(vkGetSemaphoreCounterValue(fence->device->vk_device, fence->timeline_semaphore, &completed_value));
++    vr = wine_shared_counter(fence, &completed_value);
+     if (vr != VK_SUCCESS)
+     {
+         ERR("Failed to get shared fence counter value, error %d.\n", vr);
+@@ -1594,7 +1613,7 @@ static void *vkd3d_shared_fence_worker_main(void *userdata)
+             pthread_cond_wait(&fence->cond_var, &fence->mutex);
+         }
+ 
+-        vr = VK_CALL(vkGetSemaphoreCounterValue(fence->device->vk_device, fence->timeline_semaphore, &completed_value));
++        vr = wine_shared_counter(fence, &completed_value);
+         if (vr != VK_SUCCESS)
+         {
+             ERR("Failed to get shared fence counter value, error %d.\n", vr);
+@@ -1626,6 +1645,11 @@ static void *vkd3d_shared_fence_worker_main(void *userdata)
+ 
+         pthread_mutex_unlock(&fence->mutex);
+ 
++        if (fence->mapped)
++        {
++            Sleep(1);
++            continue;
++        }
+         completed_value++;
+         vr = VK_CALL(vkWaitSemaphores(fence->device->vk_device, &wait_info, 10000000ull));
+         if (vr != VK_SUCCESS && vr != VK_TIMEOUT)
+@@ -1659,7 +1683,7 @@ static HRESULT d3d12_shared_fence_set_native_sync_handle_on_completion_explicit(
+         event.handle = handle;
+         event.payload = payload;
+ 
+-        if ((vr = VK_CALL(vkGetSemaphoreCounterValue(fence->device->vk_device, fence->timeline_semaphore, &completed_value))))
++        if ((vr = wine_shared_counter(fence, &completed_value)))
+         {
+             ERR("Failed to get current semaphore value, vr %d.\n", vr);
+             return hresult_from_vk_result(vr);
+@@ -1711,7 +1735,9 @@ static HRESULT d3d12_shared_fence_set_native_sync_handle_on_completion_explicit(
+         wait_info.pSemaphores = &fence->timeline_semaphore;
+         wait_info.pValues = &value;
+ 
+-        if ((vr = VK_CALL(vkWaitSemaphores(fence->device->vk_device, &wait_info, UINT64_MAX))))
++        if (fence->mapped)
++            wine_section_wait(fence, value);
++        else if ((vr = VK_CALL(vkWaitSemaphores(fence->device->vk_device, &wait_info, UINT64_MAX))))
+         {
+             ERR("Failed to wait on shared fence, vr %d.\n", vr);
+             return E_FAIL;
+@@ -1744,6 +1770,12 @@ static HRESULT STDMETHODCALLTYPE d3d12_shared_fence_Signal(d3d12_fence_iface *if
+ 
+     TRACE("iface %p, value %#"PRIx64".\n", iface, value);
+ 
++    if (fence->mapped)
++    {
++        InterlockedExchange64(&fence->mapped->value, value);
++        return S_OK;
++    }
++
+     signal_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO;
+     signal_info.pNext = NULL;
+     signal_info.semaphore = fence->timeline_semaphore;
+@@ -1808,7 +1840,28 @@ HRESULT d3d12_shared_fence_create(struct d3d12_device *device,
+         return hr;
+     }
+ 
+-    if (FAILED(hr = vkd3d_create_timeline_semaphore(device, 0, true, &object->timeline_semaphore)))
++    object->section = NULL;
++    object->mapped = NULL;
++    if (getenv("NVK_WINE_SECTION_FENCE") && !device->vk_procs.vkGetSemaphoreWin32HandleKHR
++            && (flags & D3D12_FENCE_FLAG_SHARED))
++    {
++        object->timeline_semaphore = VK_NULL_HANDLE;
++        object->section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
++                sizeof(*object->mapped), NULL);
++        if (!object->section || !(object->mapped = MapViewOfFile(object->section,
++                FILE_MAP_WRITE, 0, 0, sizeof(*object->mapped))))
++        {
++            hr = HRESULT_FROM_WIN32(GetLastError());
++            if (object->section) CloseHandle(object->section);
++            vkd3d_private_store_destroy(&object->private_store);
++            vkd3d_free(object);
++            return hr;
++        }
++        object->mapped->magic = WINE_SECTION_FENCE_MAGIC;
++        object->mapped->flags = flags;
++        InterlockedExchange64(&object->mapped->value, initial_value);
++    }
++    else if (FAILED(hr = vkd3d_create_timeline_semaphore(device, 0, true, &object->timeline_semaphore)))
+     {
+         vkd3d_private_store_destroy(&object->private_store);
+         vkd3d_free(object);
+@@ -18344,6 +18397,11 @@ static void d3d12_command_queue_wait_shared(struct d3d12_command_queue *command_
+     struct d3d12_device *device;
+     VkResult vr;
+ 
++    if (fence->mapped)
++    {
++        wine_section_wait(fence, value);
++        return;
++    }
+     assert(fence->timeline_semaphore);
+ 
+     device = command_queue->device;
+@@ -18388,6 +18446,15 @@ static void d3d12_command_queue_signal_shared(struct d3d12_command_queue *comman
+         return;
+     }
+ 
++    if (fence->mapped)
++    {
++        vr = VK_CALL(vkQueueWaitIdle(vk_queue));
++        if (vr == VK_SUCCESS)
++            InterlockedExchange64(&fence->mapped->value, value);
++        vkd3d_queue_release(vkd3d_queue);
++        VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(device, vr == VK_ERROR_DEVICE_LOST);
++        return;
++    }
+     memset(&signal_semaphore_info, 0, sizeof(signal_semaphore_info));
+     signal_semaphore_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+     signal_semaphore_info.semaphore = fence->timeline_semaphore;
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index bf8aabf..aa07307 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -165,6 +165,16 @@ static unsigned int get_spec_version(const VkExtensionProperties *extensions,
+ static bool is_extension_disabled(const char *extension_name)
+ {
+     char disabled_extensions[VKD3D_PATH_MAX];
++    char app[VKD3D_PATH_MAX];
++    char split_memory[8];
++
++    /* The split-memory NVK configuration puts mapped descriptor buffers in
++     * host RAM. Descriptor sets use NVK's device-local descriptor pool. */
++    if (!strcmp(extension_name, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME)
++            && vkd3d_get_env_var("NVK_CROSSOVER_SPLIT_MEMORY", split_memory, sizeof(split_memory))
++            && !strcmp(split_memory, "1") && vkd3d_get_program_name(app)
++            && !strcmp(app, "3DMarkSteelNomad.exe"))
++        return true;
+ 
+     if (!vkd3d_get_env_var("VKD3D_DISABLE_EXTENSIONS", disabled_extensions, sizeof(disabled_extensions)))
+         return false;
+@@ -5977,11 +5987,22 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateSharedHandle(d3d12_device_if
+ 
+         if (!is_shared_ID3D12Fence(fence_iface))
+         {
++            INFO("Rejected private fence flags %#x.\n", impl_from_ID3D12Fence(fence_iface)->d3d12_flags);
+             ID3D12Fence_Release(fence_iface);
+             return DXGI_ERROR_INVALID_CALL;
+         }
+ 
+         fence = shared_impl_from_ID3D12Fence(fence_iface);
++        if (fence->section)
++        {
++            HRESULT result = E_NOTIMPL;
++            if (!name && access == GENERIC_ALL)
++                result = DuplicateHandle(GetCurrentProcess(), fence->section, GetCurrentProcess(),
++                        handle, 0, attributes && attributes->bInheritHandle, DUPLICATE_SAME_ACCESS)
++                        ? S_OK : HRESULT_FROM_WIN32(GetLastError());
++            ID3D12Fence_Release(fence_iface);
++            return result;
++        }
+ 
+         if (attributes)
+             FIXME("attributes %p not handled\n", attributes);
+@@ -6124,6 +6145,26 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_OpenSharedHandle(d3d12_device_ifac
+             return hr;
+         }
+ 
++        if (fence->section)
++        {
++            struct wine_section_fence *mapped = MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, sizeof(*mapped));
++            HANDLE copy;
++            if (!mapped || mapped->magic != WINE_SECTION_FENCE_MAGIC ||
++                    !DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS))
++            {
++                if (mapped) UnmapViewOfFile(mapped);
++                ID3D12Fence1_Release(&fence->ID3D12Fence_iface);
++                *object = NULL;
++                return E_INVALIDARG;
++            }
++            UnmapViewOfFile(fence->mapped);
++            CloseHandle(fence->section);
++            fence->mapped = mapped;
++            fence->d3d12_flags = mapped->flags;
++            fence->section = copy;
++            return return_interface(&fence->ID3D12Fence_iface, &IID_ID3D12Fence, riid, object);
++        }
++
+         import_info.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR;
+         import_info.pNext = NULL;
+         import_info.semaphore = fence->timeline_semaphore;
+diff --git a/libs/vkd3d/state.c b/libs/vkd3d/state.c
+index 9c29c2d..814bda5 100644
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -6691,7 +6691,13 @@ static uint32_t vkd3d_bindless_state_get_bindless_flags(struct d3d12_device *dev
+ 
+     /* Always use a typed offset buffer. Otherwise, we risk ending up with unbounded size on view maps.
+      * Fortunately, we can place descriptors directly if we have descriptor buffers, so this is not required. */
+-    if (!d3d12_device_uses_descriptor_buffers(device))
++    /* For the split-memory NVK configuration, exact views avoid looking up a
++     * separate offset in mapped host memory on every typed buffer access. */
++    char app[VKD3D_PATH_MAX];
++    const char *exact_views = getenv("STEEL_EXACT_TEXEL_VIEWS");
++    bool use_exact_views = exact_views && !strcmp(exact_views, "1")
++            && vkd3d_get_program_name(app) && !strcmp(app, "3DMarkSteelNomad.exe");
++    if (!d3d12_device_uses_descriptor_buffers(device) && !use_exact_views)
+         flags |= VKD3D_TYPED_OFFSET_BUFFER;
+ 
+     /* We must use root SRV and UAV due to alignment requirements for 16-bit storage,
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 6d3ccc6..ac531d4 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -637,8 +637,18 @@ struct vkd3d_shared_fence_waiting_event
+     struct vkd3d_waiting_event wait;
+ };
+ 
++struct wine_section_fence
++{
++    uint64_t magic;
++    D3D12_FENCE_FLAGS flags;
++    volatile LONG64 value;
++};
++#define WINE_SECTION_FENCE_MAGIC UINT64_C(0x4e564b46454e4301)
++
+ struct d3d12_shared_fence
+ {
++    HANDLE section;
++    struct wine_section_fence *mapped;
+     d3d12_fence_iface ID3D12Fence_iface;
+     LONG refcount_internal;
+     LONG refcount;
