@@ -133,6 +133,32 @@ host="$PWD/out/crossover-host/lib"
 (cd "$GAME/bin/x64" && SteamAppId=1091500 "$runner" "$host" ./Cyberpunk2077.exe -benchmark)
 ```
 
+### Steam Play
+
+要让 Steam 库里的「开始」直接使用 3070，只需给运行 Windows 版游戏的 64 位 Steam bottle 配置一次。实测使用 CrossOver Preview 20260717。下面的设置会影响该 bottle 里的其他程序。
+
+1. 完全退出该 bottle 中的 Steam。备份 bottle 的 `cxbottle.conf` 和将要替换的 DLL。在本页的源码构建完成后，把 `out/crossover-win/bin/` 中的 `dxgi.dll`、`d3d11.dll`、`d3d12.dll`、`d3d12core.dll` 放入该 bottle 的 `drive_c/windows/system32/`。实测还在此处使用了 DXVK-NVAPI 提供的 x64 `nvapi64.dll`。若游戏目录已有同名 DLL，核对它们与 bottle 中的版本一致。
+2. 编辑 `~/Library/Application Support/CrossOver/Bottles/Steam/cxbottle.conf`，将下列键合并到已有的 `[EnvironmentVariables]` 段，替换同名键并保留其他设置。把示例中的 `/absolute/path/to/repo` 换为自己的仓库绝对路径。Steam 启动时需要能从该目录同时找到 `libMoltenVK.dylib` 和 `libvulkan_nouveau.dylib`。
+
+   ```ini
+   [EnvironmentVariables]
+   "CX_GRAPHICS_BACKEND" = "wined3d"
+   "DYLD_LIBRARY_PATH" = "/absolute/path/to/repo/out/crossover-host/lib"
+   "NVMTL_ENABLE" = "1"
+   "NVMTL_SHMIRROR" = "0"
+   "NVK_CROSSOVER_SPLIT_MEMORY" = "1"
+   "NVK_DESC_POOL_BAR" = "0"
+   "NVK_SYSMEM_GPU_UNCACHED" = "0"
+   "VKD3D_CONFIG" = "single_queue,no_staggered_submit,mutable_single_set"
+   "NVK_WINE_SECTION_FENCE" = "1"
+   "NVK_CROSSOVER_LOCAL_RECORDS" = "1"
+   "MESA_VK_WSI_DEBUG" = "sw"
+   "DXVK_CONFIG" = "dxgi.hideNvidiaGpu = False"
+   ```
+
+3. 从同一个 bottle 打开 Wine 配置（`winecfg`）。在「应用程序」选择默认设置，在「函数库」分别添加 `dxgi`、`d3d11`、`d3d12`、`d3d12core`、`nvapi64`，将加载顺序设为 `native,builtin`。这会把选择保存到 `HKCU\Software\Wine\DllOverrides`，Steam 重启后也会使用它。
+4. 从 CrossOver 重新打开该 bottle 的 Steam，保持游戏的 Steam 启动选项为空，在库里点击《赛博朋克 2077》的「开始」。实测 Steam 通过 REDprelauncher 拉起 `Cyberpunk2077.exe`，游戏进程加载了上述目录中的 NVK，VKD3D 日志确认启用了 `mutable_single_set`。FSR 由游戏内的画质设置控制。
+
 ## 本次干净构建验收
 
 2026-12-10 在 Apple Silicon 上将构建所需仓库文件复制到新目录，从固定上游版本下载源码。主机端从零编译 Mesa 的两个生成工具、x86_64 NVK 和 Wine 加载器；Windows 端从零编译四个 PE32+ x64 DLL 及三个探针。运行探针时仅复用本机已安装的内核驱动、Metal 插件和现有 Steam bottle。加载器日志确认三个进程均使用新目录中的 ICD。内存探针读回 `1234abcd`，跨进程 fence 完成 5 → 6 → 7，窗口探针连续六次 Present 成功。上表的 Steel Nomad 分数来自此前的完整主界面测试。

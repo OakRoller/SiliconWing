@@ -28,7 +28,7 @@ patches, no recompiling — the game simply finds an NVIDIA GPU where the built-
 
 ## Benchmarks
 
-Game benchmark summaries, ray tracing off, MacBook Pro M1 Pro vs the same Mac with an RTX 3070 over Thunderbolt 3:
+These native macOS benchmarks compare the M1 Pro GPU with an RTX 3070 over Thunderbolt 3 on the same MacBook Pro. Ray tracing was off.
 
 | | M1 Pro (built-in GPU) | RTX 3070 with this build | |
 |---|---|---|---|
@@ -39,6 +39,12 @@ Game benchmark summaries, ray tracing off, MacBook Pro M1 Pro vs the same Mac wi
 The honest part: every render pass and dispatch pays a fixed cost across the Thunderbolt link, so the 3070 shines when
 each frame carries a lot of pixel work and trails at low resolutions, where that fixed cost dominates. The higher you
 go, the better it looks.
+
+### Windows games in CrossOver
+
+The Windows version of **Cyberpunk 2077** ran on the RTX 3070 through D3D12 in a CrossOver Steam bottle. At 1280×800 with high textures, two full benchmark runs averaged **40.79 and 41.77 FPS**, with minimums of **23.48 and 24.15 FPS**. Ray tracing, FSR, frame generation and shmirror were off. The outdoor street and final tower shot rendered correctly. The same GPU also completed the Windows 4K Steel Nomad test at **1,990 points (19.90 FPS)**.
+
+After the one-time bottle setup, restart Steam and choose **Library → Cyberpunk 2077 → Play**. Steam loads the patched x86_64 NVK and VKD3D-Proton automatically. Leave the game's Steam launch options empty. [Steam bottle setup](docs/CROSSOVER-D3D12.md#steam-play)
 
 ## Metal compute
 
@@ -80,7 +86,7 @@ been tested on one machine. Read the whole page before installing.
 | Tested on | MacBook Pro M1 Pro, macOS 27.0.1, a Thunderbolt 3 enclosure (Intel JHL7540 controller), GeForce RTX 3070 (GA104) |
 | Should work | Ampere (RTX 30) cards; other Turing-and-newer cards are untested on Apple Silicon |
 | Games | Native Apple Silicon Metal games that use the system default GPU and are not hardened-runtime signed |
-| CrossOver | Steel Nomad runs on the RTX 3070 through x64 D3D12 in a Steam bottle. See the [source build and measurements](docs/CROSSOVER-D3D12.md). |
+| CrossOver | Windows x64 D3D12 tested with Cyberpunk 2077 and Steel Nomad on the RTX 3070. [Build and measurements](docs/CROSSOVER-D3D12.md) |
 | Not yet | Hardened-runtime apps that restrict plug-in loading cannot be redirected. |
 
 ## Before you start
@@ -183,8 +189,7 @@ launch/usenv.sh "/Applications/Some Game.app"
 
 Arguments after the app path go to the game.
 
-**Steam games:** start the Steam client first, then pass the game's Steam app id (the number in
-`steamapps/appmanifest_<id>.acf`):
+For **native macOS Steam games**, start the Mac Steam client first, then pass the game's Steam app ID (the number in `steamapps/appmanifest_<id>.acf`).
 
 ```bash
 launch/usenv.sh "$HOME/Library/Application Support/Steam/steamapps/common/Cyberpunk 2077/Cyberpunk2077.app" 1091500

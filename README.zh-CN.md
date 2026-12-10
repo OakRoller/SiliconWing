@@ -24,7 +24,7 @@ Metal 游戏，画面照常显示在 Mac 自己的屏幕上。不用给游戏打
 
 ## 性能表现
 
-游戏自带基准测试的汇总结果，关闭光线追踪；同一台 MacBook Pro M1 Pro，对比内置 GPU 与经雷电 3 外接的 RTX 3070：
+以下为原生 macOS 版游戏的内置基准成绩。两组测试使用同一台 MacBook Pro，分别由 M1 Pro 内置 GPU 和经雷电 3 外接的 RTX 3070 渲染，均关闭光追。
 
 | | M1 Pro（内置 GPU） | 本版本 + RTX 3070 | |
 |---|---|---|---|
@@ -34,6 +34,12 @@ Metal 游戏，画面照常显示在 Mac 自己的屏幕上。不用给游戏打
 
 实话实说：每个渲染阶段和计算调度都要隔着雷电链路付出一笔固定开销。所以每帧像素工作量越大，3070 越占优；分辨率低的时候，
 这笔固定开销占了大头，就会落后。分辨率越高，表现越好。
+
+### CrossOver 中的 Windows 游戏
+
+Windows 版《赛博朋克 2077》已在 CrossOver 的 Steam bottle 中通过 D3D12 使用 RTX 3070 渲染。1280×800、高纹理下，两次完整基准平均 **40.79 和 41.77 FPS**，最低分别为 **23.48 和 24.15 FPS**。测试关闭了光追、FSR、帧生成和 shmirror，室外街道与结尾仰拍楼宇都能正常显示。同一块显卡也跑通了 Windows 版 4K Steel Nomad，成绩为 **1990 分（19.90 FPS）**。
+
+完成一次 bottle 配置后，重开 Steam，在**库 →《赛博朋克 2077》→ 开始**即可游玩。Steam 会自动加载修复版 x86_64 NVK 和 VKD3D-Proton，游戏的 Steam 启动选项留空即可。[Steam bottle 配置步骤](docs/CROSSOVER-D3D12.md#steam-play)
 
 ## Metal 计算
 
@@ -71,7 +77,7 @@ Apple Silicon 游戏默认 CPU 和 GPU 共用同一块内存，可隔着线缆�
 | 测试环境 | MacBook Pro M1 Pro、macOS 27.0.1、雷电 3 显卡盒（Intel JHL7540 控制器）、GeForce RTX 3070（GA104） |
 | 应该能用 | Ampere（RTX 30 系列）显卡；其他 Turing 及更新的显卡在 Apple Silicon 上未测试 |
 | 支持的游戏 | 使用系统默认 GPU、且没有启用强化运行时（hardened runtime）签名的原生 Apple Silicon Metal 游戏 |
-| CrossOver | Steam bottle 的 64 位 D3D12 已在 RTX 3070 上跑通 Steel Nomad，见[构建与实测](docs/CROSSOVER-D3D12.md) |
+| CrossOver | Windows 64 位 D3D12 已在 RTX 3070 上跑通《赛博朋克 2077》和 Steel Nomad。[构建与实测](docs/CROSSOVER-D3D12.md) |
 | 暂不支持 | 启用强化运行时且限制加载插件的应用无法切换到这块显卡 |
 
 ## 开始之前
@@ -167,7 +173,7 @@ launch/usenv.sh "/Applications/Some Game.app"
 
 应用路径后面的参数会原样传给游戏。
 
-**Steam 游戏：**先打开 Steam 客户端，再在后面加上游戏的 Steam 应用 ID（就是 `steamapps/appmanifest_<ID>.acf` 里的数字）：
+运行 **macOS 原生 Steam 游戏**时，先打开 Mac 版 Steam 客户端，再在命令末尾加上游戏的 Steam 应用 ID（即 `steamapps/appmanifest_<ID>.acf` 里的数字）。
 
 ```bash
 launch/usenv.sh "$HOME/Library/Application Support/Steam/steamapps/common/Cyberpunk 2077/Cyberpunk2077.app" 1091500
