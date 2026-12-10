@@ -1,0 +1,119 @@
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
+@@ -56,7 +56,6 @@
+ 
+ struct nvkmd_nvrm_dev {
+    struct nvkmd_dev base;
+-   struct hash_table *mappings;
+ 
+    int osEvent;
+    NvHandle hEvent;
+@@ -83,6 +82,8 @@
+    void *hostPtr;
+    struct nvkmd_mem *twinVram;
+    struct nvkmd_va *twinShadow;
++   NvRmApiMapping internal_mapping;
++   NvRmApiMapping client_mapping;
+ };
+ 
+ VkResult nvkmd_nvrm_mem_twin(struct nvkmd_mem *mem, uint64_t *shadow_addr_out);
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_dev.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_dev.c
+@@ -7,7 +7,6 @@
+ #include "vk_log.h"
+ 
+ #include "util/u_memory.h"
+-#include "util/hash_table.h"
+ 
+ #include "nvRmApi.h"
+ 
+@@ -33,12 +32,6 @@
+ 
+    list_inithead(&dev->base.mems);
+    simple_mtx_init(&dev->base.mems_mutex, mtx_plain);
+-
+-   dev->mappings = _mesa_hash_table_create(NULL, _mesa_hash_pointer, _mesa_key_pointer_equal);
+-   if (dev->mappings == NULL) {
+-   	  nvkmd_dev_destroy(&dev->base);
+-      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
+-   }
+ 
+    dev->osEvent = -1;
+    dev->hEvent = 0;
+@@ -78,9 +71,6 @@
+ {
+    struct nvkmd_nvrm_dev *dev = nvkmd_nvrm_dev(_dev);
+    struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(dev->base.pdev);
+-
+-   if (dev->mappings != NULL)
+-      _mesa_hash_table_destroy(dev->mappings, NULL);
+ 
+    if (dev->hEvent != 0) {
+       struct NvRmApi rm;
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
+@@ -10,7 +10,6 @@
+ #include <stdio.h>
+ 
+ #include "util/u_memory.h"
+-#include "util/hash_table.h"
+ 
+ #include "class/cl003e.h"
+ #include "class/cl0040.h"
+@@ -495,9 +494,8 @@
+       return VK_SUCCESS;
+    }
+ 
+-   NvRmApiMapping *mapping = CALLOC_STRUCT(NvRmApiMapping);
+-   if (mapping == NULL)
+-      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++   NvRmApiMapping *mapping = (map_flags & NVKMD_MEM_MAP_CLIENT) ?
++      &mem->client_mapping : &mem->internal_mapping;
+ 
+    /* System memory is mapped directly only when the caller asks for it (flag bit 15); without it every CPU map
+     * failed with NV_ERR_NOT_SUPPORTED and vkCreateDevice returned VK_ERROR_OUT_OF_DEVICE_MEMORY on RTX 20 / GTX 16.
+@@ -506,15 +504,8 @@
+    NV_STATUS nvRes = nvRmApiMapMemory(&rm, pdev->hSubdevice, mem->hMemoryPhys, 0, mem->base.size_B, mem->isSystemMem, map_flags_os33, mapping);
+    if (nvRes != NV_OK) {
+       fprintf(stderr, "[!] nvRes: %#x\n", nvRes);
+-      free(mapping);
+       return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY, "nvRmApiMapMemory(%llu B, %s) -> NV_STATUS %#x",
+                        (unsigned long long)mem->base.size_B, mem->isSystemMem ? "system" : "vidmem", nvRes);
+-   }
+-
+-   if (_mesa_hash_table_insert(dev->mappings, mapping->address, mapping) == NULL) {
+-   	nvRmApiUnmapMemory(&rm, pdev->hSubdevice, mem->hMemoryPhys, 0, mapping);
+-      free(mapping);
+-      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+ 
+    *map_out = mapping->address;
+@@ -536,24 +527,16 @@
+    if (mem->hostPtr)
+       return;
+ 
+-   struct hash_entry *ent = _mesa_hash_table_search(dev->mappings, map);
+-   if (ent == NULL) {
+-      fprintf(stderr, "[!] ent == NULL\n");
+-      return;
+-   }
+-   NvRmApiMapping *mapping = ent->data;
++   NvRmApiMapping *mapping = (flags & NVKMD_MEM_MAP_CLIENT) ?
++      &mem->client_mapping : &mem->internal_mapping;
++   assert(mapping->address == map);
+ 
+    NV_STATUS nvRes = nvRmApiUnmapMemory(&rm, pdev->hSubdevice, mem->hMemoryPhys, 0, mapping);
+    if (nvRes != NV_OK) {
+       fprintf(stderr, "[!] nvRes: %#x\n", nvRes);
+    }
+ 
+-   /* Drop the table's reference before freeing: a later lookup of the same
+-    * address would otherwise return this freed mapping and free it again,
+-    * corrupting the heap when device creation fails and tears the mappings
+-    * down (every process that enumerates Metal devices then aborts in malloc). */
+-   _mesa_hash_table_remove(dev->mappings, ent);
+-   free(mapping);
++   *mapping = (NvRmApiMapping){0};
+ }
+ 
+ static VkResult

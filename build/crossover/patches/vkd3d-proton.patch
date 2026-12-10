@@ -157,27 +157,25 @@ index b478321..2194798 100644
      signal_semaphore_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
      signal_semaphore_info.semaphore = fence->timeline_semaphore;
 diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
-index bf8aabf..aa07307 100644
+index bf8aabf..abd8d87 100644
 --- a/libs/vkd3d/device.c
 +++ b/libs/vkd3d/device.c
-@@ -165,6 +165,16 @@ static unsigned int get_spec_version(const VkExtensionProperties *extensions,
+@@ -165,6 +165,14 @@ static unsigned int get_spec_version(const VkExtensionProperties *extensions,
  static bool is_extension_disabled(const char *extension_name)
  {
      char disabled_extensions[VKD3D_PATH_MAX];
-+    char app[VKD3D_PATH_MAX];
 +    char split_memory[8];
 +
 +    /* The split-memory NVK configuration puts mapped descriptor buffers in
 +     * host RAM. Descriptor sets use NVK's device-local descriptor pool. */
 +    if (!strcmp(extension_name, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME)
 +            && vkd3d_get_env_var("NVK_CROSSOVER_SPLIT_MEMORY", split_memory, sizeof(split_memory))
-+            && !strcmp(split_memory, "1") && vkd3d_get_program_name(app)
-+            && !strcmp(app, "3DMarkSteelNomad.exe"))
++            && !strcmp(split_memory, "1"))
 +        return true;
  
      if (!vkd3d_get_env_var("VKD3D_DISABLE_EXTENSIONS", disabled_extensions, sizeof(disabled_extensions)))
          return false;
-@@ -5977,11 +5987,22 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateSharedHandle(d3d12_device_if
+@@ -5977,11 +5985,22 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateSharedHandle(d3d12_device_if
  
          if (!is_shared_ID3D12Fence(fence_iface))
          {
@@ -200,7 +198,7 @@ index bf8aabf..aa07307 100644
  
          if (attributes)
              FIXME("attributes %p not handled\n", attributes);
-@@ -6124,6 +6145,26 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_OpenSharedHandle(d3d12_device_ifac
+@@ -6124,6 +6143,26 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_OpenSharedHandle(d3d12_device_ifac
              return hr;
          }
  

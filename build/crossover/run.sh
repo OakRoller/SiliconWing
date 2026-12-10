@@ -19,6 +19,15 @@ if [[ -f "$exe" ]]; then exe=$(cd "$(dirname "$exe")" && pwd)/$(basename "$exe")
 wine="${CROSSOVER_APP:-/Applications/CrossOver.app}/Contents/SharedSupport/CrossOver/bin/wine"
 [[ -x "$wine" ]] || { echo "Set CROSSOVER_APP to the path of your CrossOver .app" >&2; exit 1; }
 export NVMTL_ENABLE=1 NVMTL_SHMIRROR=0 NVK_CROSSOVER_SPLIT_MEMORY=1
+# Keep descriptor updates off the Thunderbolt BAR.
+export NVK_DESC_POOL_BAR=${NVK_DESC_POOL_BAR:-0}
+export NVK_SYSMEM_GPU_UNCACHED=${NVK_SYSMEM_GPU_UNCACHED:-0}
+# D3D12 queues share a Vulkan queue here. Submit directly to avoid CPU-side pacing.
+export VKD3D_CONFIG=${VKD3D_CONFIG:-single_queue,no_staggered_submit}
+# Use one mutable set for typed and raw views on the cached upload path.
+if [[ $NVK_SYSMEM_GPU_UNCACHED != 1* && ",$VKD3D_CONFIG," != *,mutable_single_set,* ]]; then
+    VKD3D_CONFIG+=,mutable_single_set
+fi
 export NVK_WINE_SECTION_FENCE=1 NVK_CROSSOVER_LOCAL_RECORDS=1 STEEL_EXACT_TEXEL_VIEWS=1
 export CX_GRAPHICS_BACKEND=wined3d MESA_VK_WSI_DEBUG=sw
 export WINEDLLOVERRIDES='dxgi,d3d11,d3d12,d3d12core=n,b' DXVK_CONFIG='dxgi.hideNvidiaGpu = False'

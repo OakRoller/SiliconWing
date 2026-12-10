@@ -28,7 +28,8 @@ SUMS
 tar -xzf "$out/mesa.tar.gz" -C "$MESA" --strip-components 1
 tar -xzf "$out/ogkm.tar.gz" -C "$OGKM" --strip-components 1
 for patch in "$repo/nvk/nvk-macos.patch" "$repo/build/arm64/patches/nvk-arm64.patch" \
-             "$repo/build/arm64/patches/nvk-nvdec.patch" "$here/patches/nvk-wsi.patch"; do
+             "$repo/build/arm64/patches/nvk-nvdec.patch" "$here/patches/nvk-wsi.patch" \
+             "$here/patches/nvrm-map-lifetime.patch"; do
     (cd "$MESA" && patch --batch -p1 < "$patch")
 done
 (cd "$OGKM" && patch --batch -p1 < "$repo/build/arm64/patches/615-darwin-build.patch")
